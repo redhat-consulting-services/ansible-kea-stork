@@ -1,0 +1,8 @@
+ansible-kea-stork
+Copyright 2026 Red Hat Consulting Services
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+ISC Kea, Stork and keama are not included in this repository. They are
+downloaded or built by scripts/fetch_rpms.py and scripts/build_keama.sh and
+remain under their own licenses (Mozilla Public License 2.0).
