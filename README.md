@@ -44,4 +44,5 @@ Two networks: **mgmt** (SSH, Stork UI, agent↔server) and **dhcp** (DHCP traffi
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE). ISC Kea, Stork and keama are not included in this repository; they are downloaded or built by `scripts/fetch_rpms.py` and `scripts/build_keama.sh` and stay under their own licenses (MPL 2.0).
+Copyright 2026 Red Hat Consulting Services. Licensed under the Apache License 2.0;
+see [LICENSE](LICENSE) and [NOTICE](NOTICE). ISC Kea, Stork and keama are not included in this repository; they are downloaded or built by `scripts/fetch_rpms.py` and `scripts/build_keama.sh` and stay under their own licenses (MPL 2.0).
