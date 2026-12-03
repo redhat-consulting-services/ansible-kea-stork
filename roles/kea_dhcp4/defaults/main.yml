@@ -1,0 +1,136 @@
+---
+kea_dhcp4_packages:
+  - isc-kea-dhcp4
+  - isc-kea-hooks
+  - isc-kea-common
+kea_dhcp4_config: /etc/kea/kea-dhcp4.conf
+# ISC RPM unit name (unlike Stork, Kea is NOT prefixed with isc-)
+kea_dhcp4_service: kea-dhcp4
+kea_control_http_address: "127.0.0.1"
+# RHEL Kea only allows unix sockets under /var/run/kea (not /run/kea).
+kea_unix_socket: /var/run/kea/kea4-ctrl-socket
+
+# Mirror kea_ha default: omit libdhcp_ha when only one Kea host is inventoried.
+kea_ha_enabled: "{{ (groups['kea'] | default([]) | length) >= 2 }}"
+
+# Who owns DHCP data (subnets, pools, reservations, options, classes, lifetimes):
+#   stork   — inventory/migration seeds the FIRST deploy only. After that the live
+#             kea-dhcp4.conf (Stork edits persisted by Kea config-write) is the
+#             source of truth for every key not in kea_dhcp4_managed_keys. Ansible
+#             rewrites the file (and restarts Kea) only when managed keys change.
+#   ansible — kea_subnet4 / kea_dhcp4_migrated win on every run (Stork edits lost).
+kea_dhcp4_data_owner: stork
+# One-shot override: -e kea_dhcp4_reseed=true replaces live data with inventory.
+kea_dhcp4_reseed: false
+# Hash of the managed section last deployed (stork mode change detection).
+kea_dhcp4_managed_hash_file: /var/lib/kea/.ansible-managed.sha256
+
+# Dhcp4 keys from a migrated ISC dhcpd config (see docs/MIGRATION.md). When it
+# defines subnet4 / valid-lifetime, kea_subnet4 / kea_valid_lifetime are ignored.
+kea_dhcp4_migrated: {}
+# Parameterless hooks, loaded before HA (lease_cmds must precede libdhcp_ha).
+# All ship in isc-kea-hooks (open source since Kea 3.0).
+#   subnet_cmds  Stork subnet/pool editing ("no Kea servers with subnet_cmds")
+#   host_cmds    Stork host reservation editing
+#   class_cmds   runtime client-class changes via API
+#   limits       rate limits; inert until limits are set in class/subnet user-context
+# Keep in sync with builtin_hooks in scripts/keama_to_vars.py.
+kea_dhcp4_command_hooks:
+  - libdhcp_lease_cmds.so
+  - libdhcp_stat_cmds.so
+  - libdhcp_subnet_cmds.so
+  - libdhcp_host_cmds.so
+  - libdhcp_class_cmds.so
+  - libdhcp_limits.so
+# Answer BOOTP clients (old printers / embedded). Off: BOOTP leases NEVER expire,
+# so unknown BOOTP clients can permanently drain a pool. If enabled, restrict
+# pools with "client-class" (BOOTP queries land in class "BOOTP").
+kea_dhcp4_bootp_enabled: false
+
+# --- Host reservations in PostgreSQL (kea_hosts_db_enabled in inventory) -----
+# Packages on Kea nodes: pgsql hook + kea-admin (vendored), libpq + psql (AppStream).
+kea_dhcp4_hosts_db_packages:
+  - isc-kea-pgsql
+  - isc-kea-admin
+  - libpq
+  - postgresql
+# Merged into "hosts-database". serve-retry-continue + retry-on-startup: a
+# PostgreSQL outage never stops DHCP; Kea keeps serving and reconnects.
+# max-reconnect-tries 0 means "reconnect DISABLED" (verified in the lab: Kea
+# never recovered after PostgreSQL came back). 17280 x 5 s = 24 h of retries;
+# after that Kea keeps serving without reservations until restarted.
+kea_dhcp4_hosts_db_options:
+  on-fail: serve-retry-continue
+  retry-on-startup: true
+  max-reconnect-tries: 17280
+  reconnect-wait-time: 5000
+  connect-timeout: 10
+# Run kea-admin db-upgrade (no-op when current) after the Kea RPMs were upgraded
+# on all nodes. The playbook itself never upgrades packages (state: present).
+kea_dhcp4_hosts_db_auto_upgrade: true
+
+# Lease file cleanup interval (s). 0 = never compact kea-leases4.csv (Stork's
+# agent then sees every lease in the live CSV, but the file grows without bound).
+kea_dhcp4_lfc_interval: 3600
+
+# Global DHCP settings added when MISSING from the live/migrated config; an
+# existing value (e.g. set in Stork) always wins. CVE-2025-11232 workaround:
+# keep hostname-char-replacement "x" even on fixed versions.
+kea_dhcp4_seed_globals:
+  hostname-char-set: "[^A-Za-z0-9.-]"
+  hostname-char-replacement: "x"
+  store-extended-info: false
+
+# --- Hooks with parameters (loaded after HA) ---------------------------------
+# ddns_tuning: per-subnet hostname expressions (user-context "ddns-tuning").
+# Kea refuses to start without a parameters map ("ddns parameters must not be null").
+kea_dhcp4_ddns_tuning_enabled: false
+kea_dhcp4_ddns_tuning_parameters:
+  hostname-expr: ""
+
+# Forensic lease log: who had which IP when (audit / incident response).
+# Kea 3.0 only allows paths under /var/log/kea. Holds personal data (MAC/IP).
+kea_dhcp4_legal_log_enabled: true
+kea_dhcp4_legal_log_parameters:
+  path: /var/log/kea
+  base-name: kea-legal4
+  time-unit: day
+  count: 1
+# Kea never deletes old legal log files; a daily timer prunes them.
+# Set to your retention policy; 0 = keep forever (watch disk usage).
+kea_dhcp4_legal_log_retention_days: 365
+
+# ICMP-probe an address before offering it (ISC dhcpd ping-check equivalent).
+# Needs multi-threading (on) and CAP_NET_RAW (granted by the ISC unit).
+kea_dhcp4_ping_check_enabled: true
+kea_dhcp4_ping_check_parameters:
+  enable-ping-check: true
+  min-ping-requests: 1
+  reply-timeout: 100
+  ping-cltt-secs: 60
+  ping-channel-threads: 0
+
+# DHCPv4 leasequery: loaded only when requesters (relay/router IPs) are listed.
+kea_dhcp4_lease_query_requesters: []
+
+# flex_option: loaded only when option rules are defined, e.g.
+#   - { code: 67, add: "ifelse(option[host-name].exists,concat(option[host-name].text,'.boot'),'')" }
+kea_dhcp4_flex_options: []
+
+# RADIUS access/accounting for address assignment. Off until you have servers;
+# kea_dhcp4_radius_parameters is passed through verbatim (see Kea ARM, RADIUS).
+kea_dhcp4_radius_enabled: false
+kea_dhcp4_radius_parameters: {}
+# Extra hooks-libraries entries (e.g. flex_id from keama), appended after HA
+kea_dhcp4_extra_hooks: []
+# Never taken from kea_dhcp4_migrated; keep in sync with scripts/keama_to_vars.py
+kea_dhcp4_managed_keys:
+  - interfaces-config
+  - control-socket
+  - control-sockets
+  - lease-database
+  - hooks-libraries
+  - loggers
+  - multi-threading
+  - hosts-database
+  - hosts-databases

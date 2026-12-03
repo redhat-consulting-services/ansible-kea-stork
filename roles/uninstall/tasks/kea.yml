@@ -1,0 +1,164 @@
+---
+- name: Stop Kea and stork-agent
+  ansible.builtin.include_tasks: stop_services.yml
+  vars:
+    uninstall_stop_services:
+      - "{{ uninstall_stork_agent_service }}"
+      - "{{ uninstall_kea_service }}"
+
+- name: Remove stork-agent config and state
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ uninstall_stork_agent_env }}"
+    - "{{ uninstall_stork_agent_state }}"
+    - /etc/stork
+
+# kea_dhcp4: libpq TLS drop-in (hosts DB) and the legal-log prune timer.
+- name: Stop and disable Kea legal log prune timer
+  ansible.builtin.systemd:
+    name: kea-legal-log-prune.timer
+    state: stopped
+    enabled: false
+  failed_when: false
+
+- name: Remove Kea systemd drop-ins and timer units
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/kea-dhcp4.service.d
+    - /etc/systemd/system/kea-legal-log-prune.service
+    - /etc/systemd/system/kea-legal-log-prune.timer
+  register: uninstall_kea_units
+
+- name: Reload systemd after removing Kea units
+  when: uninstall_kea_units is changed
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Remove Kea config and state directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ [uninstall_kea_config_dir] + uninstall_kea_state_dirs }}"
+
+- name: Remove ISC Kea packages
+  ansible.builtin.include_tasks: remove_packages.yml
+  vars:
+    uninstall_packages: "{{ uninstall_isc_kea_packages }}"
+
+- name: Remove optional RHEL Kea deps
+  when: uninstall_remove_rhel_deps | bool
+  ansible.builtin.include_tasks: remove_packages.yml
+  vars:
+    uninstall_packages: "{{ uninstall_rhel_kea_packages }}"
+
+- name: Remove deployed TLS on Kea host
+  ansible.builtin.include_tasks: remove_tls.yml
+
+- name: Remove Kea dhcp firewall service
+  ansible.posix.firewalld:
+    service: dhcp
+    permanent: true
+    immediate: true
+    state: disabled
+    zone: "{{ firewall_dhcp_rules_zone | default(firewall_dhcp_zone | default('dhcp')) }}"
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Remove Kea dhcp broadcast rich rule
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4"
+      destination address="255.255.255.255"
+      accept
+    permanent: true
+    immediate: true
+    state: disabled
+    zone: "{{ firewall_dhcp_rules_zone | default(firewall_dhcp_zone | default('dhcp')) }}"
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Remove Kea HA peer firewall rules
+  when: (groups['kea'] | default([]) | length) >= 2
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4"
+      source address="{{ hostvars[item].dhcp_ip | default(hostvars[item].mgmt_ip) }}"
+      port port="{{ kea_ha_dedicated_port | default(8001) }}" protocol="tcp"
+      accept
+    permanent: true
+    immediate: true
+    state: disabled
+    zone: "{{ firewall_dhcp_rules_zone | default(firewall_dhcp_zone | default('dhcp')) }}"
+  loop: "{{ groups['kea'] | default([]) | reject('equalto', inventory_hostname) | list }}"
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Remove stork-agent firewall rule on mgmt zone
+  when: (groups['stork_servers'] | default([]) | length) > 0
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4"
+      source address="{{ hostvars[groups['stork_servers'][0]].mgmt_ip }}"
+      port port="{{ stork_agent_port | default(8080) }}" protocol="tcp"
+      accept
+    permanent: true
+    immediate: true
+    state: disabled
+    zone: "{{ firewall_mgmt_zone | default('public') }}"
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Remove Kea control firewall rule on mgmt zone
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4"
+      source address="127.0.0.1"
+      port port="{{ kea_control_http_port | default(8000) }}" protocol="tcp"
+      accept
+    permanent: true
+    immediate: true
+    state: disabled
+    zone: "{{ firewall_mgmt_zone | default('public') }}"
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Unbind dhcp interface on Kea
+  when: not (firewall_shared_interface | default(false) | bool)
+  ansible.builtin.include_tasks: firewall_unbind_dhcp.yml
+
+- name: Delete dhcp firewalld zone on Kea
+  when: not (firewall_shared_interface | default(false) | bool)
+  ansible.posix.firewalld:
+    zone: "{{ firewall_dhcp_zone | default('dhcp') }}"
+    state: absent
+    permanent: true
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Revert dhcp NIC addressing on Kea
+  when:
+    - uninstall_revert_dhcp_nic | bool
+    - dhcp_interface is defined
+  ansible.builtin.include_tasks: dhcp_nic_revert.yml
+
+- name: Remove local ISC repo and RPM cache on Kea
+  ansible.builtin.include_tasks: remove_repo.yml
+
+- name: Remove compliance / SELinux build dirs on Kea
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ compliance_remote_dir | default('/var/lib/kea/compliance') }}"
+    - "{{ selinux_policy_build_dir | default('/var/lib/kea/selinux') }}"
+
+- name: Update AIDE on Kea
+  when: uninstall_update_aide | bool
+  ansible.builtin.include_tasks: aide.yml
+
+- name: Flush uninstall handlers on Kea
+  ansible.builtin.meta: flush_handlers

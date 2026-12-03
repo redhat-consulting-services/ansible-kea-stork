@@ -1,0 +1,8 @@
+---
+repos_packages: []
+repos_dependency_check: true
+repos_gpg_dir: /etc/pki/rpm-gpg
+epel_repo_gpgkey_file: RPM-GPG-KEY-EPEL-9
+isc_local_repo_name: kea-local
+isc_local_repo_description: ISC Kea and Stork local packages
+isc_rpm_target_dir: /var/cache/kea/rpms

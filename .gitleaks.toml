@@ -1,0 +1,11 @@
+# Fetched ISC binary RPMs (gitignored) are not scanned (checksums in files/rpms/SHA256SUMS).
+title = "kea-lab gitleaks"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Vendored ISC RPM packages"
+paths = [
+  '''files/rpms/.*\.rpm''',
+]

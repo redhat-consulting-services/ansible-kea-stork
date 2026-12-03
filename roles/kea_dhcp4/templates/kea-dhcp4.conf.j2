@@ -1,0 +1,180 @@
+{# Stork-owned live data (tasks/main.yml) takes precedence over migration vars. #}
+{% set migrated = kea_dhcp4_live_data | default(kea_dhcp4_migrated | default({})) %}
+{
+  "Dhcp4": {
+    "interfaces-config": {
+      "interfaces": {{ kea_interfaces | to_json }}
+    },
+    "control-sockets": [
+      {
+        "socket-type": "unix",
+        "socket-name": "{{ kea_unix_socket }}"
+      },
+      {
+        "socket-type": "{{ 'https' if tls_enabled | bool else 'http' }}",
+        "socket-address": "{{ kea_control_http_address }}",
+        "socket-port": {{ kea_control_http_port }},
+{% if tls_enabled | bool %}
+        "trust-anchor": "{{ tls_certs_dest }}/ca.crt",
+        "cert-file": "{{ tls_certs_dest }}/{{ inventory_hostname }}/server.crt",
+        "key-file": "{{ tls_certs_dest }}/{{ inventory_hostname }}/server.key",
+        "cert-required": {{ kea_control_cert_required | bool | lower }},
+{% endif %}
+        "authentication": {
+          "type": "basic",
+          "realm": "kea-control",
+          "clients": [
+            {
+              "user": {{ vault_kea_api_user | to_json }},
+              "password": {{ vault_kea_api_password | to_json }}
+            }
+          ]
+        }
+      }
+    ],
+    "lease-database": {
+      "type": "{{ kea_lease_database_type }}",
+      "persist": true,
+      "name": "{{ kea_lease_file }}",
+      "lfc-interval": {{ kea_dhcp4_lfc_interval | int }}
+    },
+{% if kea_hosts_db_enabled | default(false) | bool %}
+    "hosts-database": {{ ({
+        'type': 'postgresql',
+        'host': kea_dhcp4_pg_host | default(kea_hosts_db_host),
+        'port': kea_hosts_db_port | default(5432) | int,
+        'name': kea_hosts_db_name | default('kea_hosts'),
+        'user': kea_hosts_db_user | default('kea'),
+        'password': vault_kea_hosts_db_password
+      } | combine(kea_dhcp4_hosts_db_options)) | to_json }},
+{% endif %}
+{% if 'valid-lifetime' not in migrated %}
+    "valid-lifetime": {{ kea_valid_lifetime }},
+{% endif %}
+    "multi-threading": {
+      "enable-multi-threading": true,
+      "thread-pool-size": 4,
+      "packet-queue-size": 64
+    },
+    "hooks-libraries": [
+{% for lib in (['libdhcp_pgsql.so'] if kea_hosts_db_enabled | default(false) | bool else []) + kea_dhcp4_command_hooks + (['libdhcp_bootp.so'] if kea_dhcp4_bootp_enabled | bool else []) %}
+      {
+        "library": "{{ kea_hooks_dir }}/{{ lib }}"
+      }{{ ',' if not loop.last else '' }}
+{% endfor %}
+{% if kea_ha_enabled | bool %},
+      {
+        "library": "{{ kea_hooks_dir }}/libdhcp_ha.so",
+        "parameters": {
+          "high-availability": [
+            {
+              "this-server-name": "{{ kea_ha_this_server_name }}",
+              "mode": "{{ kea_ha_mode }}",
+              "heartbeat-delay": 10000,
+              "max-response-delay": 60000,
+              "max-ack-delay": 5000,
+              "max-unacked-clients": 5,
+{% if tls_enabled | bool %}
+              "trust-anchor": "{{ tls_certs_dest }}/ca.crt",
+              "cert-file": "{{ tls_certs_dest }}/{{ inventory_hostname }}/server.crt",
+              "key-file": "{{ tls_certs_dest }}/{{ inventory_hostname }}/server.key",
+              "require-client-certs": true,
+{% endif %}
+              "multi-threading": {
+                "enable-multi-threading": true,
+                "http-dedicated-listener": true,
+                "http-listener-threads": 4,
+                "http-client-threads": 4
+              },
+              "peers": [
+{% for peer in kea_ha_peers %}
+                {
+                  "name": "{{ peer.name }}",
+                  "url": "{{ peer.url }}",
+                  "role": "{{ peer.role }}",
+                  "auto-failover": {{ peer.auto_failover | default(true) | bool | lower }},
+                  "basic-auth-user": {{ (peer.basic_auth_user | default(vault_kea_api_user)) | to_json }},
+                  "basic-auth-password": {{ (peer.basic_auth_password | default(vault_kea_api_password)) | to_json }}
+                }{% if not loop.last %},{% endif %}
+
+{% endfor %}
+              ]
+            }
+          ]
+        }
+      }{% endif %}
+{% set param_hooks = [] %}
+{% if kea_dhcp4_legal_log_enabled | bool %}
+{%   set _ = param_hooks.append({'library': kea_hooks_dir ~ '/libdhcp_legal_log.so', 'parameters': kea_dhcp4_legal_log_parameters}) %}
+{% endif %}
+{% if kea_dhcp4_ping_check_enabled | bool %}
+{%   set _ = param_hooks.append({'library': kea_hooks_dir ~ '/libdhcp_ping_check.so', 'parameters': kea_dhcp4_ping_check_parameters}) %}
+{% endif %}
+{% if kea_dhcp4_ddns_tuning_enabled | bool %}
+{%   set _ = param_hooks.append({'library': kea_hooks_dir ~ '/libdhcp_ddns_tuning.so', 'parameters': kea_dhcp4_ddns_tuning_parameters}) %}
+{% endif %}
+{% if kea_dhcp4_lease_query_requesters | length > 0 %}
+{%   set _ = param_hooks.append({'library': kea_hooks_dir ~ '/libdhcp_lease_query.so', 'parameters': {'requesters': kea_dhcp4_lease_query_requesters}}) %}
+{% endif %}
+{% if kea_dhcp4_flex_options | length > 0 %}
+{%   set _ = param_hooks.append({'library': kea_hooks_dir ~ '/libdhcp_flex_option.so', 'parameters': {'options': kea_dhcp4_flex_options}}) %}
+{% endif %}
+{% if kea_dhcp4_radius_enabled | bool %}
+{%   set _ = param_hooks.append({'library': kea_hooks_dir ~ '/libdhcp_radius.so', 'parameters': kea_dhcp4_radius_parameters}) %}
+{% endif %}
+{% for hook in param_hooks + kea_dhcp4_extra_hooks %},
+      {{ hook | to_json }}{% endfor %}
+
+    ],
+{% if 'subnet4' not in migrated %}
+    "subnet4": [
+{% for subnet in kea_subnet4 %}
+      {
+        "id": {{ subnet.id | default(loop.index) }},
+        "subnet": "{{ subnet.subnet }}",
+        "pools": [
+{% for pool in subnet.pools %}
+          {
+            "pool": "{{ pool.pool }}"
+          }{% if not loop.last %},{% endif %}
+
+{% endfor %}
+        ],
+        "option-data": [
+{% for opt in subnet.option_data %}
+          {
+            "name": "{{ opt.name }}",
+            "data": "{{ opt.data }}"
+          }{% if not loop.last %},{% endif %}
+
+{% endfor %}
+        ]
+      }{% if not loop.last %},{% endif %}
+
+{% endfor %}
+    ],
+{% endif %}
+{# First-deploy globals (CVE-2025-11232 workaround etc.); live/migrated values win #}
+{% for key, value in kea_dhcp4_seed_globals.items() if key not in migrated and key not in kea_dhcp4_managed_keys %}
+    {{ key | to_json }}: {{ value | to_json }},
+{% endfor %}
+{# Migrated dhcpd config (playbooks/migrate.yml + scripts/keama_to_vars.py) #}
+{% for key, value in migrated.items() if key not in kea_dhcp4_managed_keys %}
+    {{ key | to_json }}: {{ value | to_json }},
+{% endfor %}
+    "loggers": [
+      {
+        "name": "kea-dhcp4",
+        "output_options": [
+          {
+            "output": "/var/log/kea/kea-dhcp4.log",
+            "maxsize": 10485760,
+            "maxver": 8
+          }
+        ],
+        "severity": "INFO",
+        "debuglevel": 0
+      }
+    ]
+  }
+}

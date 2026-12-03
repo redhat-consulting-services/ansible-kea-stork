@@ -1,0 +1,22 @@
+---
+stork_server_package: isc-stork-server
+stork_server_env_path: /etc/stork/server.env
+stork_server_service: isc-stork-server
+stork_rest_static_files_dir: /usr/share/stork/www
+# Ports < 1024 need CAP_NET_BIND_SERVICE (drop-in when stork_ui_port is privileged).
+stork_server_bind_capability: "{{ (stork_ui_port | int) < 1024 }}"
+# Admin / password-sync via peer as OS user postgres.
+stork_db_socket_dir: /var/run/postgresql
+# Runtime: same Unix socket + SCRAM (pg_hba local stork/stork rule).
+# Do not use host=localhost — stork was hitting peer as OS user stork-server.
+stork_db_host: "{{ stork_db_socket_dir }}"
+stork_db_port: 5432
+stork_admin_default_password: admin
+# Set false to skip REST password change (leave admin/admin or whatever is in DB).
+stork_admin_password_manage: true
+# Stork 2.4 built-in DB auth method id
+stork_auth_method_id: internal
+stork_server_wait_retries: 30
+stork_server_wait_delay: 2
+# CIS/STIG often mounts /tmp noexec — keep become_user module tmp off /tmp.
+stork_postgres_remote_tmp: /var/lib/pgsql/tmp/.ansible-remote

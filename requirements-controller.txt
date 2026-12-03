@@ -1,0 +1,12 @@
+# Controller Python deps (PyPI — not in BaseOS/AppStream).
+# Connected: pip download via playbooks/offline_bundle.yml (runs verify+repair).
+# Disconnected: pip install --no-index --find-links=files/wheels -r this file
+#   (do NOT pip install --upgrade pip offline — no PyPI)
+#
+# Marker-gated transitive deps MUST be listed here too when packaging on
+# Python >= 3.14: pip download evaluates markers on the packaging host and
+# otherwise omits them. scripts/verify_controller_wheels.py enforces this.
+ansible-core>=2.16,<2.18
+ansible-lint>=24.0.0,<26
+ruamel.yaml.clib>=0.2.12
+typing_extensions>=4.4.0

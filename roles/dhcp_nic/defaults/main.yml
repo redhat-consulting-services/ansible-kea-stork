@@ -1,0 +1,5 @@
+---
+# Dual-NIC: pin dhcp_interface to inventory dhcp_ip. Shared NIC (dhcp == mgmt):
+# leave addressing alone so we do not wipe the mgmt address.
+dhcp_nic_configure_static: "{{ dhcp_interface | default('') != mgmt_interface | default('') }}"
+dhcp_nic_prefix: "{{ dhcp_network_cidr | split('/') | last }}"

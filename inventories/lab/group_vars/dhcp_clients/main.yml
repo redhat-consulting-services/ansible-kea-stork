@@ -1,0 +1,4 @@
+---
+repos_packages: "{{ packages_client }}"
+firewall_role: client
+selinux_modules: []

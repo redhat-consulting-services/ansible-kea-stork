@@ -1,0 +1,23 @@
+---
+postgresql_package: postgresql-server
+postgresql_data_dir: /var/lib/pgsql/data
+# CIS L2 often mounts /tmp and /var/tmp noexec; initdb must exec temp scripts.
+postgresql_tmpdir: /var/lib/pgsql/tmp
+# RHEL minimal/CIS images often lack en_US.UTF-8; C.UTF-8 is always available.
+postgresql_locale: C.UTF-8
+# Kea hosts DB (kea_hosts_db_enabled) adds the stork mgmt IP so Kea nodes can connect.
+postgresql_listen_addresses: >-
+  {{ 'localhost,' ~ mgmt_ip if (kea_hosts_db_enabled | default(false) | bool) else 'localhost' }}
+postgresql_port: 5432
+# Must match pg_hba host method (scram-sha-256); RHEL defaults to md5.
+postgresql_password_encryption: scram-sha-256
+postgresql_service: postgresql
+# Server TLS for remote (Kea) clients: reuse this host's tls_certs leaf, copied
+# into the data dir (PostgreSQL requires a postgres-owned 0600 key).
+postgresql_ssl: "{{ (kea_hosts_db_enabled | default(false) | bool) and (kea_hosts_db_tls | default(false) | bool) }}"
+postgresql_ssl_min_protocol: TLSv1.2
+# Module tmp for become_user postgres (CIS/STIG noexec /tmp).
+postgresql_remote_tmp: "{{ postgresql_tmpdir }}/.ansible-remote"
+# Used in pg_hba for the Stork app role (inventory normally sets these).
+stork_db_name: stork
+stork_db_user: stork

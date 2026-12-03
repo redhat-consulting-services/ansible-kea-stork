@@ -1,0 +1,47 @@
+*.retry
+.vault_pass
+.vault_pass.txt
+collections/
+reports/*.html
+reports/*.xml
+offline_bundle/
+offline_bundle-*.tar.gz
+kea-lab-transfer-*.tar.gz
+kea-transfer-*.tar.gz
+__pycache__/
+.pytest_cache/
+.ansible/
+.venv/
+inventories/*/group_vars/*/vault.yml
+!inventories/*/group_vars/*/vault.yml.example
+# Never commit SSH private keys
+*.pem
+id_rsa
+id_ecdsa
+id_ed25519
+id_ed25519_*
+!*.pub
+
+# Lab TLS CA state and BYO PEMs (private keys)
+files/tls-ca/**
+!files/tls-ca/.gitkeep
+files/tls/**
+!files/tls/README.md
+
+# Vendored offline controller deps (populated by offline_bundle.yml)
+files/galaxy/
+files/wheels/
+
+
+# Local build dirs; migration output holds site dhcpd configs (review, don't commit)
+.build/
+migration/
+
+# ISC binaries are fetched/built locally, never committed:
+#   python3 scripts/fetch_rpms.py   -> files/rpms/{aarch64,x86_64,noarch}/*.rpm
+#   scripts/build_keama.sh          -> files/keama/{aarch64,x86_64}/keama (+ src tarball)
+# SHA256SUMS in both directories stay tracked as the reference manifest.
+files/rpms/**/*.rpm
+files/keama/aarch64/
+files/keama/x86_64/
+files/keama/src/

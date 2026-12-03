@@ -1,0 +1,185 @@
+---
+- name: Assert profile exists in datastream
+  ansible.builtin.assert:
+    that:
+      - compliance_profile.id in compliance_ds_info.stdout
+    fail_msg: >-
+      Profile {{ compliance_profile.id }} not found in {{ openscap_datastream }}.
+      oscap info output:
+      {{ compliance_ds_info.stdout }}
+      {{ compliance_ds_info.stderr }}
+
+- name: Set report basename for this profile
+  ansible.builtin.set_fact:
+    compliance_report_basename: >-
+      {{ inventory_hostname }}-{{ compliance_phase }}-{{ compliance_profile.name }}
+
+# One task for both modes: two tasks registering the same var would let the
+# skipped one overwrite the result (Ansible registers skipped tasks too).
+- name: Run OpenSCAP {{ compliance_mode }}
+  when: compliance_mode in ["evaluate", "remediate"]
+  ansible.builtin.command:
+    cmd: >-
+      oscap xccdf eval
+      {{ '--remediate' if compliance_mode == 'remediate' else '' }}
+      --profile {{ compliance_profile.id }}
+      --results {{ compliance_remote_dir }}/{{ compliance_report_basename }}-results.xml
+      --report {{ compliance_remote_dir }}/{{ compliance_report_basename }}.html
+      {{ openscap_datastream }}
+  register: compliance_oscap
+  # Remediations change the system; evaluation does not.
+  changed_when: compliance_mode == "remediate"
+  # 0 = all rules passed, 2 = completed with rule failures (still writes reports)
+  failed_when: compliance_oscap.rc not in [0, 2]
+  check_mode: false
+
+- name: Fail on unsupported compliance_mode
+  ansible.builtin.fail:
+    msg: "compliance_mode must be 'evaluate' or 'remediate' (got {{ compliance_mode }})"
+  when: compliance_mode not in ["evaluate", "remediate"]
+
+- name: Stat OpenSCAP report artifacts
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ compliance_remote_dir }}/{{ compliance_report_basename }}.html"
+    - "{{ compliance_remote_dir }}/{{ compliance_report_basename }}-results.xml"
+  register: compliance_artifacts
+
+- name: Fail when OpenSCAP did not produce report files
+  ansible.builtin.fail:
+    msg: >-
+      OpenSCAP did not write expected reports under {{ compliance_remote_dir }}
+      for profile {{ compliance_profile.name }}.
+      rc={{ compliance_oscap.rc }}
+      stdout: {{ compliance_oscap.stdout }}
+      stderr: {{ compliance_oscap.stderr }}
+  when: compliance_artifacts.results | selectattr('stat.exists') | list | length < 2
+
+- name: Fetch OpenSCAP HTML report to controller
+  ansible.builtin.fetch:
+    src: "{{ compliance_remote_dir }}/{{ compliance_report_basename }}.html"
+    dest: "{{ playbook_dir }}/../{{ compliance_reports_dir }}/"
+    flat: true
+
+- name: Fetch OpenSCAP results XML to controller
+  ansible.builtin.fetch:
+    src: "{{ compliance_remote_dir }}/{{ compliance_report_basename }}-results.xml"
+    dest: "{{ playbook_dir }}/../{{ compliance_reports_dir }}/"
+    flat: true
+
+- name: Parse pass/fail rule IDs from results
+  ansible.builtin.shell: |
+    python3 <<'PY'
+    import json
+    import xml.etree.ElementTree as ET
+
+    path = "{{ compliance_remote_dir }}/{{ compliance_report_basename }}-results.xml"
+    ns = {"x": "http://checklists.nist.gov/xccdf/1.2"}
+    root = ET.parse(path).getroot()
+    passed = []
+    failed = []
+    for rr in root.findall(".//x:rule-result", ns):
+        rid = rr.get("idref")
+        res = rr.find("x:result", ns)
+        if res is None:
+            continue
+        if res.text == "pass":
+            passed.append(rid)
+        elif res.text == "fail":
+            failed.append(rid)
+    print(json.dumps({"profile": "{{ compliance_profile.name }}", "pass": passed, "fail": failed}))
+    PY
+  args:
+    executable: /bin/bash
+  register: compliance_parsed
+  changed_when: false
+  check_mode: false
+
+- name: Store compliance snapshot facts
+  ansible.builtin.set_fact:
+    compliance_snapshot: "{{ compliance_parsed.stdout | from_json }}"
+
+- name: Persist before-phase results for regression comparison
+  when: compliance_phase == "before"
+  ansible.builtin.copy:
+    dest: >-
+      {{ compliance_remote_dir }}/{{ inventory_hostname }}-{{ compliance_profile.name }}-compliance-before.json
+    content: "{{ compliance_snapshot | to_nice_json }}"
+    owner: root
+    group: root
+    mode: "0640"
+
+- name: Compare after-phase against before-phase for regressions
+  when:
+    - compliance_phase == "after"
+    - compliance_fail_on_regression | bool
+    - compliance_mode == "evaluate"
+  block:
+    # Prefer the before-phase results XML fetched to the controller: it survives
+    # uninstall.yml (which removes compliance_remote_dir on the targets), so a
+    # before/after gate around a full redeploy still works.
+    - name: Check for controller copy of before-phase results
+      ansible.builtin.stat:
+        path: >-
+          {{ playbook_dir }}/../{{ compliance_reports_dir }}/{{ inventory_hostname }}-before-{{ compliance_profile.name }}-results.xml
+      delegate_to: localhost
+      # Inventory sets ansible_become: true, which beats the become keyword;
+      # without this the controller task waits forever on sudo.
+      vars:
+        ansible_become: false
+      register: compliance_before_xml
+
+    - name: Parse before-phase results on the controller
+      when: compliance_before_xml.stat.exists
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -I
+          - -c
+          - |
+            import json, sys, xml.etree.ElementTree as ET
+            ns = {"x": "http://checklists.nist.gov/xccdf/1.2"}
+            p, f = [], []
+            for rr in ET.parse(sys.argv[1]).getroot().findall(".//x:rule-result", ns):
+                res = rr.find("x:result", ns)
+                if res is not None and res.text == "pass":
+                    p.append(rr.get("idref"))
+                elif res is not None and res.text == "fail":
+                    f.append(rr.get("idref"))
+            print(json.dumps({"pass": p, "fail": f}))
+          - "{{ compliance_before_xml.stat.path }}"
+      delegate_to: localhost
+      # Inventory sets ansible_become: true, which beats the become keyword;
+      # without this the controller task waits forever on sudo.
+      vars:
+        ansible_become: false
+      register: compliance_before_local
+      changed_when: false
+      check_mode: false
+
+    - name: Load before-phase snapshot from the target (fallback)
+      when: not compliance_before_xml.stat.exists
+      ansible.builtin.slurp:
+        src: >-
+          {{ compliance_remote_dir }}/{{ inventory_hostname }}-{{ compliance_profile.name }}-compliance-before.json
+      register: compliance_before_slurp
+
+    - name: Detect newly failing rules
+      vars:
+        compliance_before: >-
+          {{
+            (compliance_before_local.stdout | from_json)
+            if compliance_before_xml.stat.exists else
+            (compliance_before_slurp.content | b64decode | from_json)
+          }}
+      ansible.builtin.set_fact:
+        compliance_regressions: "{{ compliance_before.pass | intersect(compliance_snapshot.fail) }}"
+
+    - name: Fail when previously passing rules now fail
+      ansible.builtin.fail:
+        msg: >-
+          OpenSCAP regression on {{ inventory_hostname }}
+          (profile {{ compliance_profile.name }}):
+          {{ compliance_regressions | join(', ') }}
+      when: compliance_regressions | length > 0

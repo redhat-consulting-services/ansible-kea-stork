@@ -1,0 +1,9 @@
+---
+compliance_phase: before
+# evaluate = scan only; remediate = OpenSCAP --remediate (baseline hardening)
+compliance_mode: evaluate
+compliance_fail_on_regression: true
+# Prefer a dedicated dir; CIS/STIG often mount /var/tmp noexec (write is fine, but keep outputs together)
+compliance_remote_dir: /var/lib/kea/compliance
+# Reboot after remediate is left to the operator (STIG enables FIPS).
+compliance_remediate_reboot: false

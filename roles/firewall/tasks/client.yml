@@ -1,0 +1,43 @@
+---
+# Client initiates DHCP; open reply ports. Shared NIC → mgmt zone (keep SSH).
+- name: Ensure dedicated dhcp firewalld zone exists on client
+  when: not (firewall_shared_interface | bool)
+  ansible.posix.firewalld:
+    zone: "{{ firewall_dhcp_zone }}"
+    state: present
+    permanent: true
+  notify: Reload firewalld
+
+- name: Check whether dhcp zone is loaded in firewalld runtime
+  when: not (firewall_shared_interface | bool)
+  ansible.builtin.command:
+    cmd: firewall-cmd --get-zones
+  register: firewall_runtime_zones
+  changed_when: false
+  check_mode: false
+
+- name: Reload firewalld so the dhcp zone is available
+  when:
+    - not (firewall_shared_interface | bool)
+    - firewall_dhcp_zone not in (firewall_runtime_zones.stdout.split() | default([]))
+  ansible.builtin.command:
+    cmd: firewall-cmd --reload
+  changed_when: true
+
+# Real DHCP clients use UDP/68. perfdhcp -l <iface> for v4 sets giaddr to the
+# interface IP and receives OFFER/ACK on UDP/67 (relay-style), so open both.
+- name: Allow DHCPv4 client and perfdhcp reply ports on DHCP rules zone
+  ansible.posix.firewalld:
+    port: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: enabled
+    zone: "{{ firewall_dhcp_rules_zone }}"
+  loop:
+    - 67/udp
+    - 68/udp
+  notify: Reload firewalld
+
+- name: Bind dhcp interface into dhcp zone (firewalld + NetworkManager)
+  when: not (firewall_shared_interface | bool)
+  ansible.builtin.include_tasks: bind_dhcp_interface.yml

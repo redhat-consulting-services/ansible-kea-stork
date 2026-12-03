@@ -1,0 +1,49 @@
+---
+# Full lab / disconnected site deployment (same code; inventory selects environment).
+# Clocks first: Stork gRPC mTLS, Kea HA, RHSM and our TLS CA all fail on skew.
+- name: Time sync and clock skew pre-flight
+  hosts: stork_servers:kea:dhcp_clients
+  gather_facts: false
+  roles:
+    - role: time_sync
+
+- name: Bootstrap hostname and RHSM registration
+  hosts: stork_servers:kea:dhcp_clients
+  gather_facts: true
+  roles:
+    - role: bootstrap
+
+- name: Configure Stork server host
+  hosts: stork_servers
+  gather_facts: true
+  roles:
+    - role: repos
+    - role: tls_certs
+    - role: selinux_policy
+    - role: firewall
+    - role: postgresql
+    - role: stork_server
+
+# One Kea host = single-node (no libdhcp_ha). Two+ = HA hot-standby.
+- name: Configure Kea DHCP (single-node or HA)
+  hosts: kea
+  gather_facts: true
+  roles:
+    - role: repos
+    - role: dhcp_nic
+    - role: tls_certs
+    - role: selinux_policy
+    - role: firewall
+    - role: kea_ha
+    - role: kea_dhcp4
+    - role: stork_agent
+
+- name: Configure DHCP client / perfdhcp host
+  hosts: dhcp_clients
+  gather_facts: true
+  roles:
+    - role: repos
+    - role: dhcp_nic
+    - role: selinux_policy
+    - role: firewall
+    - role: kea_client

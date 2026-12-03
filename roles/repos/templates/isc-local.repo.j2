@@ -1,0 +1,13 @@
+# Managed by Ansible — local vendored ISC Kea/Stork RPMs (no network mirror)
+[{{ isc_local_repo_name }}]
+name={{ isc_local_repo_description }} ({{ ansible_facts['architecture'] }})
+baseurl=file://{{ isc_rpm_target_dir }}
+enabled=1
+gpgcheck=1
+repo_gpgcheck=0
+gpgkey=file://{{ repos_gpg_dir }}/{{ kea_repo_gpgkey_file }}
+       file://{{ repos_gpg_dir }}/{{ stork_repo_gpgkey_file }}
+       file://{{ repos_gpg_dir }}/{{ epel_repo_gpgkey_file }}
+sslverify=0
+metadata_expire=0
+skip_if_unavailable=0

@@ -1,0 +1,395 @@
+---
+# Smoke test: Kea (optional HA), stork-agent health, perfdhcp leases, Stork API.
+# Catches the failure modes that site.yml "ok" has historically missed:
+# agent crash-loop after register, bad agent.env (SERVER_URL / 0.0.0.0),
+# SSL_CERT_FILE on the long-running service, Stork get-state / ping failures.
+- name: Verify Kea services and HA state
+  hosts: kea
+  gather_facts: false
+  tasks:
+    - name: Assert kea-dhcp4 is active
+      ansible.builtin.command:
+        cmd: systemctl is-active kea-dhcp4
+      register: smoke_kea_active
+      changed_when: false
+      failed_when: smoke_kea_active.stdout != "active"
+
+    - name: Assert stork-agent is active
+      ansible.builtin.command:
+        cmd: systemctl is-active {{ stork_agent_service | default('isc-stork-agent') }}
+      register: smoke_agent_active
+      changed_when: false
+      failed_when: smoke_agent_active.stdout != "active"
+
+    - name: Read stork-agent env and listen state
+      ansible.builtin.shell: |
+        set -euo pipefail
+        envf=/etc/stork/agent.env
+        test -f "$envf"
+        # Forbidden: forces re-register on start / breaks gRPC mTLS
+        if grep -E '^(STORK_AGENT_SERVER_URL|SSL_CERT_FILE)=' "$envf"; then
+          echo "forbidden key in agent.env" >&2
+          exit 10
+        fi
+        if test -f /etc/systemd/system/isc-stork-agent.service.d/ssl-cert-file.conf; then
+          echo "ssl-cert-file drop-in present (breaks gRPC mTLS)" >&2
+          exit 11
+        fi
+        host=$(awk -F= '/^STORK_AGENT_HOST=/{print $2; exit}' "$envf")
+        expect="{{ stork_agent_host | default(mgmt_ip) }}"
+        if [[ -z "$host" || "$host" == "0.0.0.0" || "$host" != "$expect" ]]; then
+          echo "STORK_AGENT_HOST='$host' expected '$expect'" >&2
+          exit 12
+        fi
+        # Stork 2.6 registration markers
+        test -f /var/lib/stork-agent/token.txt
+        test -f /var/lib/stork-agent/server-cert.pem
+        port="{{ stork_agent_port | default(8080) }}"
+        ss -lnt | awk -v h="$host" -v p="$port" '
+          $4 == h ":" p || $4 == "0.0.0.0:" p || $4 == "*:" p { found=1 }
+          END { exit found ? 0 : 13 }
+        ' || { echo "agent not listening on ${host}:${port}" >&2; exit 13; }
+        echo ok
+      args:
+        executable: /bin/bash
+      register: smoke_agent_env
+      changed_when: false
+
+    - name: Restart stork-agent once (crash-loop / bad-env resiliency)
+      ansible.builtin.systemd:
+        name: "{{ stork_agent_service | default('isc-stork-agent') }}"
+        state: restarted
+      register: smoke_agent_restart
+
+    - name: Wait for stork-agent to stay active after restart
+      ansible.builtin.command:
+        cmd: systemctl is-active {{ stork_agent_service | default('isc-stork-agent') }}
+      register: smoke_agent_after_restart
+      until: smoke_agent_after_restart.stdout == "active"
+      retries: 6
+      delay: 2
+      changed_when: false
+
+    - name: Query HA status via control channel
+      when: kea_ha_enabled | default((groups['kea'] | default([]) | length) >= 2) | bool
+      ansible.builtin.uri:
+        url: "{{ tls_url_scheme | default('http') }}://127.0.0.1:{{ kea_control_http_port }}/"
+        method: POST
+        user: "{{ vault_kea_api_user }}"
+        password: "{{ vault_kea_api_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          command: ha-heartbeat
+          service: ["dhcp4"]
+        status_code: 200
+        return_content: true
+        validate_certs: "{{ tls_enabled | default(false) | bool }}"
+        ca_path: "{{ (tls_certs_dest ~ '/ca.crt') if (tls_enabled | default(false) | bool) else omit }}"
+        client_cert: "{{ (tls_certs_dest ~ '/clients/stork-agent.crt') if (tls_enabled | default(false) | bool and kea_control_cert_required | default(false) | bool) else omit }}"
+        client_key: "{{ (tls_certs_dest ~ '/clients/stork-agent.key') if (tls_enabled | default(false) | bool and kea_control_cert_required | default(false) | bool) else omit }}"
+      register: smoke_ha
+      # After a (re)start both peers pass WAITING -> SYNCING -> READY before they
+      # serve DHCP (~30 s on a fresh deploy). Wait for a serving state so the
+      # perfdhcp test below doesn't race the HA state machine.
+      until: >-
+        smoke_ha.json is defined and
+        ((smoke_ha.json if smoke_ha.json is mapping else smoke_ha.json[0]).arguments.state | default(''))
+        in smoke_ha_serving_states
+      retries: 24
+      delay: 5
+      vars:
+        smoke_ha_serving_states: [hot-standby, load-balancing, passive-backup, partner-down]
+      no_log: true
+
+    - name: Assert HA reached a serving state
+      when: kea_ha_enabled | default((groups['kea'] | default([]) | length) >= 2) | bool
+      ansible.builtin.assert:
+        that:
+          - smoke_ha.json is defined
+        fail_msg: "HA heartbeat failed on {{ inventory_hostname }}"
+        success_msg: >-
+          {{ inventory_hostname }} HA state:
+          {{ (smoke_ha.json if smoke_ha.json is mapping else smoke_ha.json[0]).arguments.state }}
+
+    - name: Probe Kea control channel (single-node)
+      when: not (kea_ha_enabled | default((groups['kea'] | default([]) | length) >= 2) | bool)
+      ansible.builtin.uri:
+        url: "{{ tls_url_scheme | default('http') }}://127.0.0.1:{{ kea_control_http_port }}/"
+        method: POST
+        user: "{{ vault_kea_api_user }}"
+        password: "{{ vault_kea_api_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          command: config-get
+          service: ["dhcp4"]
+        status_code: 200
+        return_content: true
+        validate_certs: "{{ tls_enabled | default(false) | bool }}"
+        ca_path: "{{ (tls_certs_dest ~ '/ca.crt') if (tls_enabled | default(false) | bool) else omit }}"
+        client_cert: "{{ (tls_certs_dest ~ '/clients/stork-agent.crt') if (tls_enabled | default(false) | bool and kea_control_cert_required | default(false) | bool) else omit }}"
+        client_key: "{{ (tls_certs_dest ~ '/clients/stork-agent.key') if (tls_enabled | default(false) | bool and kea_control_cert_required | default(false) | bool) else omit }}"
+      register: smoke_ctrl
+      no_log: true
+
+    - name: Assert control channel answered (single-node)
+      when: not (kea_ha_enabled | default((groups['kea'] | default([]) | length) >= 2) | bool)
+      ansible.builtin.assert:
+        that:
+          - smoke_ctrl.json is defined
+        fail_msg: "Kea control channel failed on {{ inventory_hostname }}"
+
+# docs/KEA-HOSTS-DB.md: reservations in PostgreSQL, shared by all Kea nodes.
+- name: Verify Kea host reservations database
+  hosts: kea
+  gather_facts: false
+  vars:
+    smoke_kea_api: &smoke_kea_api
+      url: "{{ tls_url_scheme | default('http') }}://127.0.0.1:{{ kea_control_http_port }}/"
+      method: POST
+      user: "{{ vault_kea_api_user }}"
+      password: "{{ vault_kea_api_password }}"
+      force_basic_auth: true
+      body_format: json
+      status_code: 200
+      return_content: true
+      validate_certs: "{{ tls_enabled | default(false) | bool }}"
+      ca_path: "{{ (tls_certs_dest ~ '/ca.crt') if (tls_enabled | default(false) | bool) else omit }}"
+    # Locally administered MAC; no ip-address, so no pool/lease side effects.
+    smoke_hostsdb_mac: "02:00:5e:00:53:01"
+  tasks:
+    - name: Skip when the hosts DB is disabled
+      when: not (kea_hosts_db_enabled | default(false) | bool)
+      ansible.builtin.meta: end_play
+
+    - name: Check Kea log for hook load errors since last start
+      ansible.builtin.shell: |
+        set -o pipefail
+        log=/var/log/kea/kea-dhcp4.log
+        start=$(grep -n 'libdhcp_pgsql.so successfully loaded' "$log" | tail -1 | cut -d: -f1)
+        [ -n "$start" ] || { echo "libdhcp_pgsql.so not loaded"; exit 1; }
+        # Load-time failures only. HOOKS_CALLOUT_* are runtime (e.g. lookups during a
+        # DB outage) and are covered by the reservation-get-page check below.
+        if tail -n +"$start" "$log" | grep -E 'HOOKS_[A-Z_]*(ERROR|EXCEPTION|INCORRECT_VERSION|NO_LOAD)|CONFIG_LOAD_FAIL' \
+             | grep -vE 'HOOKS_CALLOUT_(ERROR|EXCEPTION)'; then exit 1; fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Find a subnet to test with
+      ansible.builtin.uri:
+        <<: *smoke_kea_api
+        body: {command: subnet4-list, service: ["dhcp4"]}
+      register: smoke_subnets
+      run_once: true
+      no_log: true
+
+    - name: Set test subnet id
+      ansible.builtin.set_fact:
+        smoke_hostsdb_subnet: >-
+          {{ ((smoke_subnets.json if smoke_subnets.json is mapping else smoke_subnets.json[0]).arguments.subnets | first).id }}
+      run_once: true
+
+    - name: Hosts DB answers (reservation-get-page)
+      ansible.builtin.uri:
+        <<: *smoke_kea_api
+        # One expression so subnet-id stays an integer (Kea rejects "1").
+        body: "{{ {'command': 'reservation-get-page', 'service': ['dhcp4'], 'arguments': {'subnet-id': smoke_hostsdb_subnet | int, 'limit': 1}} }}"
+      register: smoke_page
+      no_log: true
+
+    - name: Assert hosts DB is reachable (result 0 = hosts, 3 = empty; 1 = DB error)
+      vars:
+        r: "{{ smoke_page.json if smoke_page.json is mapping else smoke_page.json[0] }}"
+      ansible.builtin.assert:
+        that: r.result in [0, 3]
+        fail_msg: "{{ inventory_hostname }}: reservation-get-page failed: {{ r.text | default('') }}"
+
+    - name: Add, read back on every node, delete
+      block:
+        - name: Add test reservation to the database
+          ansible.builtin.uri:
+            <<: *smoke_kea_api
+            body: >-
+              {{ {'command': 'reservation-add', 'service': ['dhcp4'],
+                  'arguments': {'operation-target': 'database',
+                                'reservation': {'subnet-id': smoke_hostsdb_subnet | int,
+                                                'hw-address': smoke_hostsdb_mac, 'hostname': 'smoke-hostsdb'}}} }}
+          register: smoke_add
+          run_once: true
+          no_log: true
+
+        - name: Assert reservation was added
+          ansible.builtin.assert:
+            that: (smoke_add.json if smoke_add.json is mapping else smoke_add.json[0]).result == 0
+            fail_msg: "reservation-add failed: {{ (smoke_add.json if smoke_add.json is mapping else smoke_add.json[0]).text | default('') }}"
+          run_once: true
+
+        - name: Read test reservation on this node
+          ansible.builtin.uri:
+            <<: *smoke_kea_api
+            body: >-
+              {{ {'command': 'reservation-get', 'service': ['dhcp4'],
+                  'arguments': {'subnet-id': smoke_hostsdb_subnet | int,
+                                'identifier-type': 'hw-address', 'identifier': smoke_hostsdb_mac}} }}
+          register: smoke_get
+          no_log: true
+
+        - name: Assert every node sees the reservation
+          ansible.builtin.assert:
+            that: (smoke_get.json if smoke_get.json is mapping else smoke_get.json[0]).result == 0
+            fail_msg: "{{ inventory_hostname }} does not see the reservation added on {{ ansible_play_hosts[0] }}"
+      always:
+        - name: Delete test reservation
+          ansible.builtin.uri:
+            <<: *smoke_kea_api
+            body: >-
+              {{ {'command': 'reservation-del', 'service': ['dhcp4'],
+                  'arguments': {'operation-target': 'database', 'subnet-id': smoke_hostsdb_subnet | int,
+                                'identifier-type': 'hw-address', 'identifier': smoke_hostsdb_mac}} }}
+          run_once: true
+          failed_when: false
+          no_log: true
+
+- name: Run perfdhcp from client
+  hosts: dhcp_clients
+  gather_facts: false
+  vars:
+    # rc=3 means some exchanges incomplete; allow a single flake on a 5-packet burst.
+    smoke_perfdhcp_min_acks: 3
+  tasks:
+    - name: Send a short perfdhcp burst on dhcp interface
+      ansible.builtin.command:
+        # -d 2 / -W: wait longer for late OFFERs; rc=3 is OK if enough ACKs land.
+        cmd: >-
+          perfdhcp -4 -r 1 -n 5 -d 2 -W 2000000
+          -l {{ dhcp_interface }}
+      register: smoke_perfdhcp
+      changed_when: false
+      failed_when: false
+
+    - name: Show perfdhcp output
+      ansible.builtin.debug:
+        msg: |
+          perfdhcp rc={{ smoke_perfdhcp.rc }} on {{ dhcp_interface }}
+          {{ smoke_perfdhcp.stdout | default('') }}
+          {{ smoke_perfdhcp.stderr | default('') }}
+
+    # Second "received packets:" line is REQUEST-ACK (after DISCOVER-OFFER).
+    - name: Count completed REQUEST-ACK exchanges
+      ansible.builtin.set_fact:
+        smoke_perfdhcp_acks: >-
+          {{
+            (
+              smoke_perfdhcp.stdout
+              | regex_findall('received packets:\\s*(\\d+)')
+              | last
+              | default('0')
+            ) | int
+          }}
+
+    # rc=0: all exchanges OK. rc=3: some drops — accept if enough ACKs completed.
+    - name: Fail when perfdhcp did not complete enough DHCP exchanges
+      when: >-
+        smoke_perfdhcp.rc not in [0, 3]
+        or (
+          smoke_perfdhcp.rc == 3
+          and (smoke_perfdhcp_acks | int) < (smoke_perfdhcp_min_acks | int)
+        )
+      ansible.builtin.fail:
+        msg: >-
+          perfdhcp failed (rc={{ smoke_perfdhcp.rc }},
+          REQUEST-ACK received={{ smoke_perfdhcp_acks }}/{{ smoke_perfdhcp_min_acks }} required)
+          on {{ dhcp_interface }}.
+          Check Kea is listening on the DHCP L2 segment,
+          firewalld allows UDP/67 on kea and UDP/67+68 on the client dhcp zone,
+          dhcp_nic static addressing is applied, and hypervisor/UTM DHCP is
+          disabled on the dhcp network (no competing server on .1).
+          See perfdhcp output above.
+
+- name: Verify Stork TLS, authorized machines, get-state, DHCP data
+  hosts: stork_servers
+  gather_facts: false
+  tasks:
+    - name: Assert stork-server is active
+      ansible.builtin.command:
+        cmd: systemctl is-active {{ stork_server_service | default('isc-stork-server') }}
+      register: smoke_stork_active
+      changed_when: false
+      failed_when: smoke_stork_active.stdout != "active"
+
+    - name: Probe Stork UI/API version (TLS CA when enabled)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        base="{{ tls_url_scheme | default('http') }}://127.0.0.1:{{ stork_ui_port }}"
+        curl_opts=(-fsS --max-time 10)
+        {% if tls_enabled | default(false) | bool %}
+        curl_opts+=(--cacert "{{ tls_certs_dest }}/ca.crt")
+        {% endif %}
+        curl "${curl_opts[@]}" "${base}/api/version" | grep -q version
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Query Stork machines and subnets (authorized + get-state + dhcp4)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        jar=$(mktemp)
+        trap 'rm -f "$jar"' EXIT
+        base="{{ tls_url_scheme | default('http') }}://127.0.0.1:{{ stork_ui_port }}"
+        expect_machines="{{ groups['kea'] | default([]) | length }}"
+        curl_opts=(-sS)
+        {% if tls_enabled | default(false) | bool %}
+        curl_opts+=(--cacert "{{ tls_certs_dest }}/ca.crt")
+        {% endif %}
+        curl "${curl_opts[@]}" -c "$jar" -X POST "${base}/api/sessions" \
+          -H 'Content-Type: application/json' \
+          -d "$(python3 - <<'PY'
+        import json, os
+        print(json.dumps({
+            "authenticationMethodId": os.environ.get("STORK_AUTH_METHOD", "internal"),
+            "identifier": os.environ["STORK_ADMIN_USER"],
+            "secret": os.environ["STORK_ADMIN_PASSWORD"],
+        }))
+        PY
+        )" -o /dev/null
+        machines=$(curl "${curl_opts[@]}" -b "$jar" "${base}/api/machines?start=0&limit=100")
+        subnets=$(curl "${curl_opts[@]}" -b "$jar" "${base}/api/subnets?start=0&limit=100")
+        # hostname + lastVisitedAt + active dhcp4 prove gRPC get-state worked
+        # (POST /machines/{id}/ping needs serverToken; skip that API here)
+        python3 - "$machines" "$subnets" "$expect_machines" <<'PY'
+        import json, sys
+        machines = json.loads(sys.argv[1])
+        subnets = json.loads(sys.argv[2])
+        expect = int(sys.argv[3])
+        items = machines.get("items", machines if isinstance(machines, list) else [])
+        if len(items) < expect:
+            raise SystemExit(f"expected >={expect} machines, got {len(items)}: {machines}")
+        for m in items:
+            addr = m.get("address")
+            if not m.get("authorized"):
+                raise SystemExit(f"machine {addr} not authorized: {m}")
+            if not m.get("hostname"):
+                raise SystemExit(f"machine {addr} missing hostname (get-state never succeeded?): {m}")
+            if not m.get("lastVisitedAt"):
+                raise SystemExit(f"machine {addr} never visited: {m}")
+            daemons = m.get("daemons") or []
+            dhcp4 = [d for d in daemons if d.get("name") == "dhcp4" and d.get("active")]
+            if not dhcp4:
+                raise SystemExit(f"machine {addr} has no active dhcp4 daemon: {daemons}")
+        sitems = subnets.get("items", subnets if isinstance(subnets, list) else [])
+        total = subnets.get("total", len(sitems))
+        if total < 1 and len(sitems) < 1:
+            raise SystemExit(f"expected subnet data, got: {subnets}")
+        print("ok")
+        PY
+      args:
+        executable: /bin/bash
+      environment:
+        STORK_AUTH_METHOD: "{{ stork_auth_method_id | default('internal') }}"
+        STORK_ADMIN_USER: "{{ stork_admin_user }}"
+        STORK_ADMIN_PASSWORD: "{{ vault_stork_admin_password }}"
+      register: smoke_stork_api
+      no_log: true
+      changed_when: false

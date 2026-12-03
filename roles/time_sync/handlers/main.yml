@@ -1,0 +1,6 @@
+---
+# Restart (not reload): makestep only applies to the first updates after start.
+- name: Restart chronyd
+  ansible.builtin.systemd:
+    name: chronyd
+    state: restarted

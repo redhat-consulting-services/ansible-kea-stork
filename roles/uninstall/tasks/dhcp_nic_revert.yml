@@ -1,0 +1,59 @@
+---
+- name: Find NetworkManager connection UUID for dhcp NIC revert
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - -t
+      - -f
+      - UUID,DEVICE
+      - connection
+      - show
+      - --active
+  register: uninstall_nic_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Set dhcp NIC UUID for revert
+  ansible.builtin.set_fact:
+    uninstall_nic_uuid: >-
+      {{
+        (
+          (uninstall_nic_active.stdout_lines | default([]))
+          | map('split', ':')
+          | selectattr('1', 'defined')
+          | selectattr('1', 'equalto', dhcp_interface)
+          | map(attribute='0')
+          | list
+          + ['']
+        ) | first
+      }}
+
+- name: Restore dhcp NIC to ipv4.method=auto
+  when: uninstall_nic_uuid | length > 0
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - connection
+      - modify
+      - uuid
+      - "{{ uninstall_nic_uuid }}"
+      - ipv4.method
+      - auto
+      - ipv4.addresses
+      - ""
+      - ipv4.ignore-auto-dns
+      - "no"
+      - ipv4.never-default
+      - "no"
+  failed_when: false
+
+- name: Reapply dhcp NIC after revert
+  when: uninstall_nic_uuid | length > 0
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - device
+      - reapply
+      - "{{ dhcp_interface }}"
+  failed_when: false

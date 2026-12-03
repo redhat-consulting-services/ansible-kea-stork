@@ -1,0 +1,8 @@
+---
+galaxy_info:
+  role_name: uninstall
+  author: kea
+  description: Tear down Kea/Stork site deploy (packages, config, firewall, DB)
+  license: Apache-2.0
+  min_ansible_version: "2.14"
+dependencies: []

@@ -1,0 +1,8 @@
+---
+- name: Stop and disable services
+  ansible.builtin.service:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop: "{{ uninstall_stop_services | default([]) }}"
+  failed_when: false

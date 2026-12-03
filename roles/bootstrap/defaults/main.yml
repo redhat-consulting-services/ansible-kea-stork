@@ -1,0 +1,13 @@
+---
+# Hostname: inventory_hostname, or set kea_hostname per host; optional kea_domain → FQDN
+kea_hostname: "{{ inventory_hostname }}"
+kea_domain: ""
+bootstrap_set_hostname: true
+
+# subscription-manager (activation key + org from vault)
+bootstrap_rhsm_register: true
+# Optional Satellite / Capsule (leave empty for hosted RHSM)
+rhsm_server_hostname: ""
+rhsm_rhsm_baseurl: ""
+# Auto-attach / repos after register (activation keys usually bind content)
+rhsm_auto_attach: false

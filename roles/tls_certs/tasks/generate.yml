@@ -1,0 +1,114 @@
+---
+- name: Initialize TLS leaf specs (stork-agent client)
+  run_once: true
+  ansible.builtin.set_fact:
+    tls_generate_specs:
+      - "clients/stork-agent:stork-agent,localhost:127.0.0.1"
+
+- name: Append Stork server leaf specs from inventory
+  run_once: true
+  ansible.builtin.set_fact:
+    tls_generate_specs: >-
+      {{
+        tls_generate_specs
+        + [
+          (
+            item ~ ':'
+            ~ (
+              (
+                [item, 'localhost']
+                + ([hostvars[item].kea_hostname] if hostvars[item].kea_hostname is defined else [])
+                + (
+                  [hostvars[item].kea_hostname ~ '.' ~ kea_domain]
+                  if (hostvars[item].kea_hostname is defined and kea_domain | default('') | length > 0)
+                  else []
+                )
+                + ([item ~ '.' ~ kea_domain] if (kea_domain | default('') | length > 0) else [])
+                + (hostvars[item].tls_dns_sans | default([]))
+                + (tls_extra_dns_sans | default([]))
+              ) | select('string') | reject('equalto', '') | unique | list | join(',')
+            )
+            ~ ':'
+            ~ (
+              (
+                [hostvars[item].mgmt_ip, '127.0.0.1']
+                + (hostvars[item].tls_ip_sans | default([]))
+                + (tls_extra_ip_sans | default([]))
+              )
+              | reject('none') | select('string') | reject('equalto', '') | unique | list | join(',')
+            )
+          )
+        ]
+      }}
+  loop: "{{ groups['stork_servers'] | default([]) }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Append Kea host leaf specs from inventory group
+  run_once: true
+  ansible.builtin.set_fact:
+    tls_generate_specs: >-
+      {{
+        tls_generate_specs
+        + [
+          (
+            item ~ ':'
+            ~ (
+              (
+                [item, 'localhost']
+                + ([hostvars[item].kea_hostname] if hostvars[item].kea_hostname is defined else [])
+                + (
+                  [hostvars[item].kea_hostname ~ '.' ~ kea_domain]
+                  if (hostvars[item].kea_hostname is defined and kea_domain | default('') | length > 0)
+                  else []
+                )
+                + ([item ~ '.' ~ kea_domain] if (kea_domain | default('') | length > 0) else [])
+                + (hostvars[item].tls_dns_sans | default([]))
+                + (tls_extra_dns_sans | default([]))
+              ) | select('string') | reject('equalto', '') | unique | list | join(',')
+            )
+            ~ ':'
+            ~ (
+              (
+                [hostvars[item].mgmt_ip, hostvars[item].dhcp_ip, '127.0.0.1']
+                + (hostvars[item].tls_ip_sans | default([]))
+                + (tls_extra_ip_sans | default([]))
+              )
+              | reject('none') | select('string') | reject('equalto', '') | unique | list | join(',')
+            )
+          )
+        ]
+      }}
+  loop: "{{ groups['kea'] | default([]) }}"
+  loop_control:
+    label: "{{ item }}"
+
+# Inventory ansible_become_password is for remote VMs — must not sudo on the controller.
+- name: Ensure controller TLS state directory exists
+  run_once: true
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_connection: local
+    ansible_become: false
+    ansible_become_password: ""
+  ansible.builtin.file:
+    path: "{{ tls_ca_state_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Generate CA and leaf certificates on controller
+  run_once: true
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_connection: local
+    ansible_become: false
+    ansible_become_password: ""
+  ansible.builtin.command:
+    argv: "{{ [playbook_dir ~ '/../scripts/gen_lab_tls.sh', tls_ca_state_dir, tls_ca_cn, (tls_cert_days | string)] + tls_generate_specs }}"
+  environment:
+    TLS_EC_CURVE: "{{ tls_ec_curve }}"
+    TLS_CA_ORG: "{{ tls_ca_org }}"
+  register: tls_generate_cmd
+  changed_when: "'GENERATED' in tls_generate_cmd.stdout"

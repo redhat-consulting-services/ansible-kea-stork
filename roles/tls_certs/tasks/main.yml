@@ -1,0 +1,19 @@
+---
+# Do NOT use meta: end_host here — that aborts the rest of the play for this
+# host (firewall, postgresql, stork_server, kea_dhcp4, stork_agent, …).
+# When tls_enabled flips false, only this role must no-op.
+- name: Generate lab CA and leaf certs on controller
+  when:
+    - tls_enabled | default(false) | bool
+    - tls_cert_source == "generated"
+  ansible.builtin.include_tasks: generate.yml
+
+- name: Deploy BYO PEMs from controller
+  when:
+    - tls_enabled | default(false) | bool
+    - tls_cert_source == "byo"
+  ansible.builtin.include_tasks: byo.yml
+
+- name: Deploy PEMs and trust CA on this host
+  when: tls_enabled | default(false) | bool
+  ansible.builtin.include_tasks: deploy.yml

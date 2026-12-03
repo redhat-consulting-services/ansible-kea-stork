@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: repos
+  author: kea-lab
+  description: Local file:// repo from vendored ISC RPMs
+  license: MPL-2.0
+  min_ansible_version: "2.14"
+  platforms:
+    - name: EL
+      versions:
+        - "9"
+dependencies: []

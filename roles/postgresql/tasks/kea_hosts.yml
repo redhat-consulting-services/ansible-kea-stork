@@ -1,0 +1,61 @@
+---
+# Kea host reservations DB on the existing Stork PostgreSQL instance: separate
+# database + login role. Kea nodes connect over TCP (pg_hba in main.yml); the
+# schema is created by kea-admin from a Kea node (roles/kea_dhcp4/tasks/hosts_db.yml).
+- name: Assert Kea hosts DB password is set in vault
+  ansible.builtin.assert:
+    that:
+      - vault_kea_hosts_db_password is defined
+      - vault_kea_hosts_db_password is string
+      - vault_kea_hosts_db_password | length >= 16
+    fail_msg: >-
+      kea_hosts_db_enabled is true but vault_kea_hosts_db_password is missing or
+      shorter than 16 characters. Add it to group_vars/all/vault.yml.
+  no_log: true
+
+- name: Ensure postgres module tmp exists (noexec /tmp)
+  ansible.builtin.file:
+    path: "{{ postgresql_remote_tmp }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+
+- name: Ensure Kea hosts DB role exists with vault password
+  community.postgresql.postgresql_user:
+    name: "{{ kea_hosts_db_user }}"
+    password: "{{ vault_kea_hosts_db_password }}"
+    role_attr_flags: LOGIN,NOSUPERUSER,NOCREATEDB,NOCREATEROLE
+    login_unix_socket: /var/run/postgresql
+  become: true
+  become_user: postgres
+  vars:
+    ansible_remote_tmp: "{{ postgresql_remote_tmp }}"
+  no_log: true
+
+- name: Ensure Kea hosts database exists, owned by the Kea role
+  community.postgresql.postgresql_db:
+    name: "{{ kea_hosts_db_name }}"
+    owner: "{{ kea_hosts_db_user }}"
+    encoding: UTF8
+    login_unix_socket: /var/run/postgresql
+  become: true
+  become_user: postgres
+  vars:
+    ansible_remote_tmp: "{{ postgresql_remote_tmp }}"
+
+# PUBLIC gets CONNECT on new databases by default; pg_hba already limits who can
+# reach kea_hosts, this also stops other local roles (e.g. stork) from connecting.
+- name: Restrict CONNECT on the Kea hosts database to its owner
+  community.postgresql.postgresql_privs:
+    database: postgres
+    type: database
+    objs: "{{ kea_hosts_db_name }}"
+    privs: CONNECT
+    roles: PUBLIC
+    state: absent
+    login_unix_socket: /var/run/postgresql
+  become: true
+  become_user: postgres
+  vars:
+    ansible_remote_tmp: "{{ postgresql_remote_tmp }}"

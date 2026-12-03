@@ -1,0 +1,125 @@
+---
+# Pin the dhcp NIC to inventory dhcp_ip. UTM/shared-network DHCP on this
+# segment races Kea and leaves eth1 as ipv4.method=auto (seen as 192.168.128.1).
+- name: Require dhcp_ip when configuring the dhcp NIC
+  ansible.builtin.assert:
+    that:
+      - dhcp_ip is defined
+      - dhcp_ip | length > 0
+      - dhcp_interface is defined
+    fail_msg: "dhcp_nic needs dhcp_ip and dhcp_interface on {{ inventory_hostname }}"
+
+- name: Find NetworkManager connection UUID for dhcp interface
+  when: dhcp_nic_configure_static | bool
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - -t
+      - -f
+      - UUID,DEVICE
+      - connection
+      - show
+      - --active
+  register: dhcp_nic_nm_active
+  changed_when: false
+  check_mode: false
+
+- name: Set dhcp NIC NM UUID
+  when: dhcp_nic_configure_static | bool
+  ansible.builtin.set_fact:
+    dhcp_nic_nm_uuid: >-
+      {{
+        (
+          dhcp_nic_nm_active.stdout_lines
+          | map('split', ':')
+          | selectattr('1', 'defined')
+          | selectattr('1', 'equalto', dhcp_interface)
+          | map(attribute='0')
+          | list
+          + ['']
+        ) | first
+      }}
+
+- name: Fail when dhcp interface has no active NM connection
+  when:
+    - dhcp_nic_configure_static | bool
+    - dhcp_nic_nm_uuid | length == 0
+  ansible.builtin.fail:
+    msg: >-
+      No active NetworkManager connection for {{ dhcp_interface }} on
+      {{ inventory_hostname }}. Attach the NIC or set dhcp_nic_configure_static=false.
+
+- name: Read current dhcp NIC IPv4 method and address
+  when:
+    - dhcp_nic_configure_static | bool
+    - dhcp_nic_nm_uuid | length > 0
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - -g
+      - ipv4.method,ipv4.addresses
+      - connection
+      - show
+      - uuid
+      - "{{ dhcp_nic_nm_uuid }}"
+  register: dhcp_nic_nm_ipv4
+  changed_when: false
+  check_mode: false
+
+- name: Configure static IPv4 on dhcp NIC
+  when:
+    - dhcp_nic_configure_static | bool
+    - dhcp_nic_nm_uuid | length > 0
+    - >
+      (dhcp_nic_nm_ipv4.stdout_lines[0] | default('') | trim) != 'manual'
+      or
+      (dhcp_ip ~ '/' ~ dhcp_nic_prefix)
+      not in (dhcp_nic_nm_ipv4.stdout_lines[1] | default(''))
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - connection
+      - modify
+      - uuid
+      - "{{ dhcp_nic_nm_uuid }}"
+      - ipv4.method
+      - manual
+      - ipv4.addresses
+      - "{{ dhcp_ip }}/{{ dhcp_nic_prefix }}"
+      - ipv4.gateway
+      - ""
+      - ipv4.dns
+      - ""
+      - ipv4.ignore-auto-dns
+      - "yes"
+      - ipv4.never-default
+      - "yes"
+  register: dhcp_nic_nm_modified
+
+- name: Reapply dhcp NIC addressing
+  when:
+    - dhcp_nic_configure_static | bool
+    - dhcp_nic_nm_uuid | length > 0
+    - dhcp_nic_nm_modified is changed
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - device
+      - reapply
+      - "{{ dhcp_interface }}"
+
+- name: Verify dhcp NIC has inventory address
+  when: dhcp_nic_configure_static | bool
+  ansible.builtin.command:
+    argv:
+      - ip
+      - -4
+      - -o
+      - addr
+      - show
+      - dev
+      - "{{ dhcp_interface }}"
+  register: dhcp_nic_ip_addr
+  changed_when: false
+  check_mode: false
+  failed_when: dhcp_ip not in dhcp_nic_ip_addr.stdout

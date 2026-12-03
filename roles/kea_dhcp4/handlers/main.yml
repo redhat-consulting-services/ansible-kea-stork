@@ -1,0 +1,12 @@
+---
+- name: Restart kea-dhcp4
+  ansible.builtin.service:
+    name: "{{ kea_dhcp4_service }}"
+    state: restarted
+
+- name: Update AIDE database
+  ansible.builtin.shell: "{{ lookup('file', playbook_dir ~ '/../scripts/aide_update_baseline.sh') }}"
+  args:
+    executable: /bin/bash
+  when: aide_update_after_install | default(true) | bool
+  changed_when: true

@@ -1,0 +1,8 @@
+---
+collections:
+  - name: ansible.posix
+    version: 1.6.2
+  - name: community.general
+    version: 10.7.0
+  - name: community.postgresql
+    version: 3.14.0

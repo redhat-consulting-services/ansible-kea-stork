@@ -1,0 +1,190 @@
+---
+# Same pins as lab — RPMs under files/rpms/ (scripts/fetch_rpms.py); no external ISC yum repo.
+kea_version: "3.0.5"
+kea_rpm_nvr: "3.0.5-isc20261026134027.el9"
+stork_version: "2.6.0"
+stork_server_rpm_release:
+  aarch64: "2.6.0.261009212504-1"
+  x86_64: "2.6.0.261009212733-1"
+stork_agent_rpm_release:
+  aarch64: "2.6.0.261009212500-1"
+  x86_64: "2.6.0.261009212727-1"
+
+isc_rpm_controller_dir: "{{ playbook_dir }}/../files/rpms"
+# Production/disconnected naming (not kea-lab)
+isc_rpm_target_dir: /var/cache/kea/rpms
+isc_local_repo_name: kea-local
+isc_local_repo_description: ISC Kea and Stork local packages
+kea_repo_gpgkey_file: isc-kea-3-0.asc
+stork_repo_gpgkey_file: isc-stork.asc
+epel_repo_gpgkey_file: RPM-GPG-KEY-EPEL-9
+
+# SSH user + private key path from vault (not root; key material stays on disk).
+ansible_user: "{{ vault_ansible_user }}"
+ansible_ssh_private_key_file: "{{ vault_ansible_ssh_private_key_file }}"
+ansible_become: true
+ansible_become_method: sudo
+ansible_become_password: "{{ vault_ansible_become_password }}"
+ansible_ssh_pipelining: false
+
+# Hostname / RHSM (secrets in vault)
+kea_domain: ""
+bootstrap_set_hostname: true
+bootstrap_rhsm_register: true
+# Disconnected: usually a Satellite / Capsule hostname
+rhsm_server_hostname: CHANGE_ME_SATELLITE_HOSTNAME
+rhsm_rhsm_baseurl: ""
+
+# Time sync (roles/time_sync) — set this. STIG/site-baseline remediation leaves chrony
+# pointing at servers that are unreachable here; a 2 h skew broke Stork gRPC
+# mTLS ("tls: bad certificate"). site.yml fails early when clocks are off.
+time_sync_servers: []          # e.g. [10.0.0.10] — your internal stratum 1/2
+# Off: NTP via time_sync_servers is the supported path. Set true only to also
+# take time from the (synced) KVM hypervisor via /dev/ptp0 (loads ptp_kvm).
+time_sync_kvm_ptp_refclock: false
+time_sync_max_skew_seconds: 2
+# Set true once time_sync_servers is reachable, to fail on unsynced hosts.
+time_sync_require_synchronized: false
+
+mgmt_network_cidr: CHANGE_ME_MGMT_CIDR
+dhcp_network_cidr: CHANGE_ME_DHCP_CIDR
+# Dual-NIC: different names. Shared NIC: set both to the same iface (e.g. eth0);
+# firewall keeps SSH on public and skips dhcp-zone rebind / static dhcp_ip pin.
+dhcp_interface: CHANGE_ME_DHCP_IFACE
+mgmt_interface: CHANGE_ME_MGMT_IFACE
+
+# 443 when TLS on; 8080 when cleartext. Stork always sends HSTS — browsers then
+# force HTTPS, so cleartext on :443 looks like "invalid credentials" / broken login.
+# After disabling TLS, clear HSTS for the host (chrome://net-internals/#hsts) or
+# use the new http://<mgmt_ip>:8080 URL with vault_stork_admin_password (not admin/admin).
+stork_ui_port: "{{ 443 if (tls_enabled | bool) else 8080 }}"
+# Stork UI sources (default in role: [0.0.0.0/0] = any). Restrict e.g.:
+# stork_ui_allowed_cidrs:
+#   - "{{ mgmt_network_cidr }}"
+#   - 10.50.0.0/16
+stork_agent_port: 8080
+kea_control_http_port: 8000
+kea_ha_dedicated_port: 8001
+
+# Control-plane TLS (Stork UI HTTPS; Kea control HTTPS; HA mTLS). Off by default.
+# Prefer true if operators use a browser against the UI (HSTS; see stork_ui_port).
+tls_enabled: false
+tls_cert_source: generated # generated | byo
+tls_certs_src: "{{ playbook_dir }}/../files/tls"
+tls_ca_state_dir: "{{ playbook_dir }}/../files/tls-ca"
+tls_certs_dest: /etc/pki/kea
+tls_ca_cn: kea-CA
+tls_ca_org: kea
+tls_ca_trust_filename: kea-ca.crt
+tls_ec_curve: secp384r1 # ECDSA P-384+; see docs/TLS-PKI.md
+kea_control_cert_required: false
+tls_url_scheme: "{{ 'https' if tls_enabled | bool else 'http' }}"
+# Extra SANs for generated leaves (also settable per-host / stork_servers).
+# After changing, delete files/tls-ca/<host>/ (or files/tls-ca) and re-run site.
+# tls_dns_sans:
+#   - stork.example.com
+#   - dhcp-ui.example.com
+# tls_ip_sans: []
+# tls_extra_dns_sans: []   # applied to every leaf
+compliance_remote_dir: /var/lib/kea/compliance
+selinux_policy_build_dir: /var/lib/kea/selinux
+
+# Kea host reservations in PostgreSQL (docs/KEA-HOSTS-DB.md).
+# Reservations live in a hosts DB so Stork can edit them; leases stay memfile.
+# Reuses the Stork PostgreSQL instance (separate database + role).
+kea_hosts_db_enabled: true
+kea_hosts_db_name: kea_hosts
+kea_hosts_db_user: kea
+kea_hosts_db_host: "{{ hostvars[groups['stork_servers'][0]].mgmt_ip }}"
+kea_hosts_db_port: 5432
+# TLS Kea→PostgreSQL (libpq verify-full against tls_certs_dest/ca.crt; pg_hba hostssl).
+kea_hosts_db_tls: "{{ tls_enabled | bool }}"
+# Name verified against the stork leaf's DNS SANs. RHEL 9 libpq 13 ignores IP
+# SANs, so Kea connects to kea_hosts_db_host (IP, via PGHOSTADDR) but checks this
+# name. No DNS lookup happens. Must be a DNS SAN on the stork certificate.
+kea_hosts_db_tls_server_name: "{{ groups['stork_servers'][0] }}"
+# tls_enabled is false here by default: then Kea→PostgreSQL is cleartext on the
+# mgmt network (SCRAM still protects the password). Enable TLS for production.
+
+stork_db_name: stork
+stork_db_user: stork
+stork_rest_host: "0.0.0.0"
+stork_admin_user: admin
+
+kea_lease_database_type: memfile
+kea_lease_file: /var/lib/kea/kea-leases4.csv
+kea_hooks_dir: /usr/lib64/kea/hooks
+
+kea_subnet4:
+  - id: 1
+    subnet: CHANGE_ME_DHCP_SUBNET
+    pools:
+      - pool: CHANGE_ME_DHCP_POOL
+    option_data:
+      - name: routers
+        data: CHANGE_ME_DHCP_ROUTER
+      - name: domain-name-servers
+        data: CHANGE_ME_DHCP_DNS
+
+kea_valid_lifetime: 3600
+kea_interfaces:
+  - "{{ dhcp_interface }}"
+
+packages_isc_stork:
+  - isc-stork-server
+packages_isc_kea:
+  - isc-kea-common
+  - isc-kea-dhcp4
+  - isc-kea-hooks
+  - isc-stork-agent
+packages_isc_client:
+  - isc-kea-common
+  - isc-kea-perfdhcp
+
+packages_rhel_stork:
+  - postgresql-server
+  - postgresql
+  - postgresql-contrib
+  - python3-psycopg2
+  - createrepo_c
+  - firewalld
+  - rsync
+# log4cplus is fetched into files/rpms/ by scripts/fetch_rpms.py (no EPEL repo on hosts)
+packages_rhel_kea:
+  - log4cplus
+  - createrepo_c
+  - firewalld
+  - rsync
+packages_rhel_client:
+  - log4cplus
+  - createrepo_c
+  - firewalld
+  - rsync
+
+packages_stork: "{{ packages_isc_stork + packages_rhel_stork }}"
+# Hosts DB (kea_hosts_db_enabled): pgsql hook + kea-admin (vendored) and the
+# libpq + psql client from AppStream — new RPMs that need approval on the site.
+packages_isc_kea_hosts_db:
+  - isc-kea-pgsql
+  - isc-kea-admin
+packages_rhel_kea_hosts_db:
+  - libpq
+  - postgresql
+packages_kea: >-
+  {{
+    packages_isc_kea + packages_rhel_kea
+    + ((packages_isc_kea_hosts_db + packages_rhel_kea_hosts_db) if (kea_hosts_db_enabled | bool) else [])
+  }}
+packages_client: "{{ packages_isc_client + packages_rhel_client }}"
+
+# SSG title: "CIS Red Hat Enterprise Linux 9 Benchmark for Level 2 - Server"
+openscap_datastream: /usr/share/xml/scap/ssg/content/ssg-rhel9-ds.xml
+openscap_profiles:
+  - name: cis
+    id: xccdf_org.ssgproject.content_profile_cis
+  - name: stig
+    id: xccdf_org.ssgproject.content_profile_stig
+openscap_profile: xccdf_org.ssgproject.content_profile_cis
+compliance_reports_dir: reports
+
+aide_update_after_install: true

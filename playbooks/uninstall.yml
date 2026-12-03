@@ -1,0 +1,63 @@
+---
+# Tear down what playbooks/site.yml deployed (ISC packages, configs, DB, firewall
+# rules, local repo, TLS PEMs). Does not unregister RHSM or wipe the OS.
+#
+# Safety gate — required:
+#   ansible-playbook -i inventories/<env> playbooks/uninstall.yml \
+#     -e uninstall_confirm=yes --ask-vault-pass
+#
+# Useful extras:
+#   -e uninstall_remove_rhel_deps=true   # also drop postgresql*, createrepo_c, …
+#   -e uninstall_revert_dhcp_nic=true    # dhcp NIC back to ipv4.method=auto
+#   --limit stork_servers               # Stork host only
+#
+- name: Confirm destructive uninstall
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Require uninstall_confirm=yes
+      ansible.builtin.assert:
+        that:
+          - uninstall_confirm | default('') | string | lower == 'yes'
+        fail_msg: >-
+          Refusing to uninstall. Re-run with -e uninstall_confirm=yes.
+          This removes ISC Kea/Stork packages, configs, the Stork DB, firewall
+          openings, TLS under tls_certs_dest, and the local RPM repo cache.
+
+- name: Uninstall DHCP client / perfdhcp host
+  hosts: dhcp_clients
+  gather_facts: true
+  roles:
+    - role: uninstall
+      vars:
+        uninstall_profile: client
+
+- name: Uninstall Kea DHCP hosts
+  hosts: kea
+  gather_facts: true
+  roles:
+    - role: uninstall
+      vars:
+        uninstall_profile: kea
+
+- name: Uninstall Stork server host
+  hosts: stork_servers
+  gather_facts: true
+  roles:
+    - role: uninstall
+      vars:
+        uninstall_profile: stork
+
+- name: Uninstall summary
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Reminder after uninstall
+      ansible.builtin.debug:
+        msg: >-
+          Uninstall finished. Re-deploy with playbooks/site.yml.
+          Stork UI admin resets to admin/admin until the role sets vault_stork_admin_password.
+          Hostname and RHSM registration are left untouched.
+          Optional: -e uninstall_remove_rhel_deps=true, -e uninstall_revert_dhcp_nic=true.

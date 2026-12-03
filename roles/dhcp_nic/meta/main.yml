@@ -1,0 +1,5 @@
+---
+galaxy_info:
+  role_name: dhcp_nic
+  description: Static addressing for the isolated DHCP NIC
+dependencies: []

@@ -1,0 +1,30 @@
+---
+tls_enabled: false
+tls_cert_source: generated
+tls_certs_src: "{{ playbook_dir }}/../files/tls"
+tls_ca_state_dir: "{{ playbook_dir }}/../files/tls-ca"
+tls_certs_dest: /etc/pki/kea
+tls_ca_cn: kea-CA
+tls_ca_org: kea
+# Filename used only if tls_install_os_trust is true (default false).
+tls_ca_trust_filename: kea-ca.crt
+# Never put a private/self-signed CA in the OS trust bundle. Kea uses
+# trust-anchor; Ansible/curl use ca_path / --cacert against tls_certs_dest/ca.crt.
+tls_install_os_trust: false
+tls_cert_days: 825
+# ECDSA P-384 (secp384r1) or higher (e.g. secp521r1). Not P-256.
+tls_ec_curve: secp384r1
+# Unit names restarted when PEMs under tls_certs_dest change (empty = derive in deploy).
+tls_stork_server_service: isc-stork-server
+tls_kea_service: kea-dhcp4
+tls_stork_agent_service: isc-stork-agent
+tls_restart_services: []
+# Extra SANs merged into every generated leaf (in addition to hostname/IP defaults).
+# Per-host/group overrides: tls_dns_sans / tls_ip_sans (lists).
+tls_extra_dns_sans: []
+tls_extra_ip_sans: []
+# Documentational; generate.yml builds leaves from stork + groups['kea'].
+tls_leaf_names:
+  - stork
+tls_client_names:
+  - stork-agent

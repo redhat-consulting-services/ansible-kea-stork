@@ -1,0 +1,61 @@
+---
+- name: Remove ISC client packages
+  ansible.builtin.include_tasks: remove_packages.yml
+  vars:
+    uninstall_packages: "{{ uninstall_isc_client_packages }}"
+
+- name: Remove optional RHEL client deps
+  when: uninstall_remove_rhel_deps | bool
+  ansible.builtin.include_tasks: remove_packages.yml
+  vars:
+    uninstall_packages: "{{ uninstall_rhel_client_packages }}"
+
+- name: Remove client dhcp firewall ports
+  ansible.posix.firewalld:
+    port: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: disabled
+    zone: "{{ firewall_dhcp_rules_zone | default(firewall_dhcp_zone | default('dhcp')) }}"
+  loop:
+    - 67/udp
+    - 68/udp
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Unbind dhcp interface on client
+  when: not (firewall_shared_interface | default(false) | bool)
+  ansible.builtin.include_tasks: firewall_unbind_dhcp.yml
+
+- name: Delete dhcp firewalld zone on client
+  when: not (firewall_shared_interface | default(false) | bool)
+  ansible.posix.firewalld:
+    zone: "{{ firewall_dhcp_zone | default('dhcp') }}"
+    state: absent
+    permanent: true
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Revert dhcp NIC addressing on client
+  when:
+    - uninstall_revert_dhcp_nic | bool
+    - dhcp_interface is defined
+  ansible.builtin.include_tasks: dhcp_nic_revert.yml
+
+- name: Remove local ISC repo and RPM cache on client
+  ansible.builtin.include_tasks: remove_repo.yml
+
+- name: Remove compliance / SELinux build dirs on client
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ compliance_remote_dir | default('/var/lib/kea/compliance') }}"
+    - "{{ selinux_policy_build_dir | default('/var/lib/kea/selinux') }}"
+
+- name: Update AIDE on client
+  when: uninstall_update_aide | bool
+  ansible.builtin.include_tasks: aide.yml
+
+- name: Flush uninstall handlers on client
+  ansible.builtin.meta: flush_handlers

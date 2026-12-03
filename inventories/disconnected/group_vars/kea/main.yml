@@ -1,0 +1,24 @@
+---
+repos_packages: "{{ packages_kea }}"
+firewall_role: kea
+selinux_modules: []
+
+# HA when 2+ hosts are in group kea. Single-node: omit the second host from hosts.yml
+# (or set kea_ha_enabled: false). Peers are built in roles/kea_ha from groups['kea'].
+kea_ha_enabled: "{{ (groups['kea'] | default([]) | length) >= 2 }}"
+kea_ha_mode: hot-standby
+
+stork_server_url: "{{ tls_url_scheme }}://{{ hostvars[groups['stork_servers'][0]].mgmt_ip }}:{{ stork_ui_port }}"
+# Address Stork server dials (must be reachable from stork). Listen is 0.0.0.0 by default.
+stork_agent_host: "{{ mgmt_ip }}"
+
+# Typical existing-site state (preserved by the playbook):
+# ddns_tuning is loaded on the site and needs a parameters map; hostname
+# expressions are per subnet in user-context (Stork-owned data).
+kea_dhcp4_ddns_tuning_enabled: true
+kea_dhcp4_ddns_tuning_parameters:
+  hostname-expr: ""
+# 0 = never compact kea-leases4.csv so Stork's agent sees all leases in the live
+# CSV (recommended with Stork). The file grows without bound: monitor /var/lib/kea.
+kea_dhcp4_lfc_interval: 0
+

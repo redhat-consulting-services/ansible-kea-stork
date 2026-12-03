@@ -1,0 +1,238 @@
+---
+# Host reservations in PostgreSQL (docs/KEA-HOSTS-DB.md). The DB and role are
+# created on the stork host by roles/postgresql; here: packages, libpq TLS env,
+# connectivity check, schema init/upgrade with kea-admin.
+- name: Assert Kea hosts DB password is set in vault
+  ansible.builtin.assert:
+    that:
+      - vault_kea_hosts_db_password is defined
+      - vault_kea_hosts_db_password | length >= 16
+    fail_msg: kea_hosts_db_enabled is true but vault_kea_hosts_db_password is missing/short.
+  no_log: true
+
+- name: Install Kea PostgreSQL hook, kea-admin and PostgreSQL client
+  ansible.builtin.package:
+    name: "{{ kea_dhcp4_hosts_db_packages }}"
+    state: present
+  notify: Update AIDE database
+
+# Kea 3.0's pgsql backend has no TLS parameters; it uses libpq, which reads
+# PGSSLMODE/PGSSLROOTCERT from the environment. verify-full = encrypted and the
+# server cert must chain to our CA and match kea_hosts_db_host.
+# libpq 13 (RHEL 9) only matches DNS SANs. With TLS, connect to the IP
+# (PGHOSTADDR, no DNS) and verify the certificate against a DNS name (host).
+- name: Assert kea_hosts_db_host is an IPv4 address
+  ansible.builtin.assert:
+    that:
+      - kea_hosts_db_host is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
+    fail_msg: >-
+      kea_hosts_db_host must be the stork mgmt IPv4 address (got {{ kea_hosts_db_host }});
+      the DNS name for TLS verification goes in kea_hosts_db_tls_server_name.
+
+- name: Set kea_dhcp4 libpq host and environment
+  ansible.builtin.set_fact:
+    kea_dhcp4_pg_host: >-
+      {{ kea_hosts_db_tls_server_name if (kea_hosts_db_tls | default(false) | bool) else kea_hosts_db_host }}
+    kea_dhcp4_pg_env: >-
+      {{
+        {'PGSSLMODE': 'verify-full', 'PGSSLROOTCERT': tls_certs_dest ~ '/ca.crt',
+         'PGHOSTADDR': kea_hosts_db_host}
+        if (kea_hosts_db_tls | default(false) | bool) else
+        {'PGSSLMODE': 'disable'}
+      }}
+
+- name: Set Kea hosts DB connection string for checks
+  ansible.builtin.set_fact:
+    kea_dhcp4_pg_conninfo: >-
+      host={{ kea_dhcp4_pg_host }} port={{ kea_hosts_db_port | default(5432) }}
+      dbname={{ kea_hosts_db_name | default('kea_hosts') }}
+      user={{ kea_hosts_db_user | default('kea') }} connect_timeout=10
+
+- name: Ensure kea-dhcp4 systemd drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/{{ kea_dhcp4_service }}.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Configure libpq TLS for kea-dhcp4
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/{{ kea_dhcp4_service }}.service.d/pgsql-tls.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (kea_dhcp4 hosts DB). libpq settings for libdhcp_pgsql.
+      [Service]
+      {% for k, v in kea_dhcp4_pg_env.items() %}
+      Environment="{{ k }}={{ v }}"
+      {% endfor %}
+  register: kea_dhcp4_pg_dropin
+  notify: Restart kea-dhcp4
+
+- name: Reload systemd after libpq drop-in change
+  when: kea_dhcp4_pg_dropin is changed
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+# Fails early with a readable reason (firewall, pg_hba, TLS, password) instead
+# of Kea silently serving without reservations (serve-retry-continue).
+- name: Check Kea hosts DB connectivity
+  ansible.builtin.command:
+    argv:
+      - psql
+      - "{{ kea_dhcp4_pg_conninfo }}"
+      - -Atc
+      - SELECT 1
+  environment: "{{ kea_dhcp4_pg_env | combine({'PGPASSWORD': vault_kea_hosts_db_password}) }}"
+  register: kea_dhcp4_pg_check
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Fail when the Kea hosts DB is unreachable
+  when: kea_dhcp4_pg_check.rc != 0
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }} cannot reach the hosts DB
+      {{ kea_hosts_db_user | default('kea') }}@{{ kea_hosts_db_host }}:{{ kea_hosts_db_port | default(5432) }}/{{ kea_hosts_db_name | default('kea_hosts') }}
+      (sslmode={{ kea_dhcp4_pg_env.PGSSLMODE }}, verify name {{ kea_dhcp4_pg_host }}):
+      {{ kea_dhcp4_pg_check.stderr | default('') }}
+      Check: stork firewall (5432 from this mgmt IP), pg_hba, listen_addresses,
+      the stork leaf DNS SANs (must contain {{ kea_dhcp4_pg_host }}) and the vault password.
+
+# Schema: once per play (shared DB). kea-admin exports the password to psql.
+- name: Read Kea hosts DB schema version
+  ansible.builtin.command:
+    argv:
+      - kea-admin
+      - db-version
+      - pgsql
+      - -h
+      - "{{ kea_dhcp4_pg_host }}"
+      - -P
+      - "{{ kea_hosts_db_port | default(5432) | string }}"
+      - -u
+      - "{{ kea_hosts_db_user | default('kea') }}"
+      - -p
+      - "{{ vault_kea_hosts_db_password }}"
+      - -n
+      - "{{ kea_hosts_db_name | default('kea_hosts') }}"
+  environment: "{{ kea_dhcp4_pg_env }}"
+  run_once: true
+  register: kea_dhcp4_schema_version
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Set Kea hosts DB schema state
+  ansible.builtin.set_fact:
+    kea_dhcp4_schema_before: >-
+      {{ kea_dhcp4_schema_version.stdout_lines | default([]) | select('match', '^[0-9]+\.[0-9]+$') | list | last | default('') }}
+  run_once: true
+
+- name: Initialize Kea hosts DB schema
+  when: kea_dhcp4_schema_before | length == 0
+  ansible.builtin.command:
+    argv:
+      - kea-admin
+      - db-init
+      - pgsql
+      - -h
+      - "{{ kea_dhcp4_pg_host }}"
+      - -P
+      - "{{ kea_hosts_db_port | default(5432) | string }}"
+      - -u
+      - "{{ kea_hosts_db_user | default('kea') }}"
+      - -p
+      - "{{ vault_kea_hosts_db_password }}"
+      - -n
+      - "{{ kea_hosts_db_name | default('kea_hosts') }}"
+  environment: "{{ kea_dhcp4_pg_env }}"
+  run_once: true
+  register: kea_dhcp4_schema_init
+  changed_when: kea_dhcp4_schema_init.rc == 0
+  failed_when: false
+  no_log: true
+
+- name: Fail when schema initialization failed
+  when:
+    - kea_dhcp4_schema_before | length == 0
+    - kea_dhcp4_schema_init.rc | default(0) != 0
+  ansible.builtin.fail:
+    msg: >-
+      kea-admin db-init pgsql failed (rc={{ kea_dhcp4_schema_init.rc }}).
+      {{ kea_dhcp4_schema_init.stderr | default('') }} {{ kea_dhcp4_schema_init.stdout | default('') }}
+  run_once: true
+
+# Upgrade scripts skip versions that don't apply, so this is a no-op when current.
+- name: Upgrade Kea hosts DB schema to this Kea version
+  when:
+    - kea_dhcp4_schema_before | length > 0
+    - kea_dhcp4_hosts_db_auto_upgrade | bool
+  ansible.builtin.command:
+    argv:
+      - kea-admin
+      - db-upgrade
+      - pgsql
+      - -h
+      - "{{ kea_dhcp4_pg_host }}"
+      - -P
+      - "{{ kea_hosts_db_port | default(5432) | string }}"
+      - -u
+      - "{{ kea_hosts_db_user | default('kea') }}"
+      - -p
+      - "{{ vault_kea_hosts_db_password }}"
+      - -n
+      - "{{ kea_hosts_db_name | default('kea_hosts') }}"
+  environment: "{{ kea_dhcp4_pg_env }}"
+  run_once: true
+  register: kea_dhcp4_schema_upgrade
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Fail when schema upgrade failed
+  when:
+    - kea_dhcp4_schema_before | length > 0
+    - kea_dhcp4_hosts_db_auto_upgrade | bool
+    - kea_dhcp4_schema_upgrade.rc | default(0) != 0
+  ansible.builtin.fail:
+    msg: >-
+      kea-admin db-upgrade pgsql failed (rc={{ kea_dhcp4_schema_upgrade.rc }}).
+      {{ kea_dhcp4_schema_upgrade.stderr | default('') }} {{ kea_dhcp4_schema_upgrade.stdout | default('') }}
+  run_once: true
+
+- name: Re-read Kea hosts DB schema version
+  ansible.builtin.command:
+    argv:
+      - kea-admin
+      - db-version
+      - pgsql
+      - -h
+      - "{{ kea_dhcp4_pg_host }}"
+      - -P
+      - "{{ kea_hosts_db_port | default(5432) | string }}"
+      - -u
+      - "{{ kea_hosts_db_user | default('kea') }}"
+      - -p
+      - "{{ vault_kea_hosts_db_password }}"
+      - -n
+      - "{{ kea_hosts_db_name | default('kea_hosts') }}"
+  environment: "{{ kea_dhcp4_pg_env }}"
+  run_once: true
+  register: kea_dhcp4_schema_version_after
+  changed_when: false
+  no_log: true
+
+- name: Report Kea hosts DB schema version
+  vars:
+    kea_dhcp4_schema_after: >-
+      {{ kea_dhcp4_schema_version_after.stdout_lines | select('match', '^[0-9]+\.[0-9]+$') | list | last | default('?') }}
+  ansible.builtin.debug:
+    msg: >-
+      Kea hosts DB schema: {{ kea_dhcp4_schema_before | default('', true) or 'none' }}
+      -> {{ kea_dhcp4_schema_after }}
+  run_once: true
+  changed_when: (kea_dhcp4_schema_before | default('')) != kea_dhcp4_schema_after

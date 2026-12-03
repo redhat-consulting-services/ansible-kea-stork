@@ -1,0 +1,35 @@
+---
+# Apply OpenSCAP remediations for baseline hardening (CIS L2 and/or DISA STIG).
+#
+# Run once on fresh RHEL 9.8 hosts BEFORE site.yml when you need the lab/disconnected
+# nodes brought to the SSG baseline (not only assumed-hardened).
+#
+#   ansible-playbook -i inventories/lab playbooks/harden.yml --ask-vault-pass
+#
+# STIG remediates enable FIPS mode. Reboot afterward (not automated):
+#   ansible -i inventories/lab stork_servers:kea:dhcp_clients -b -m reboot
+#
+# Override profiles for STIG-only:
+#   -e '{"openscap_profiles":[{"name":"stig","id":"xccdf_org.ssgproject.content_profile_stig"}]}'
+- name: OpenSCAP baseline hardening (CIS + STIG remediations)
+  hosts: stork_servers:kea:dhcp_clients
+  gather_facts: true
+  vars:
+    compliance_mode: remediate
+    compliance_phase: harden
+    compliance_fail_on_regression: false
+  roles:
+    - role: compliance_check
+
+- name: Remind operator about post-STIG reboot / FIPS
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Print FIPS / reboot note
+      ansible.builtin.debug:
+        msg: >-
+          OpenSCAP remediations finished. DISA STIG enables FIPS — reboot hosts
+          before site.yml if fips-mode-setup reports a pending reboot. Reports are
+          under {{ compliance_reports_dir | default('reports') }}/.

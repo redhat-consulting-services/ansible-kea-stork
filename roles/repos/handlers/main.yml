@@ -1,0 +1,12 @@
+---
+- name: Update dnf cache
+  ansible.builtin.command:
+    cmd: dnf makecache --refresh --disablerepo='*' --enablerepo={{ isc_local_repo_name }}
+  changed_when: true
+
+- name: Update AIDE database
+  ansible.builtin.shell: "{{ lookup('file', playbook_dir ~ '/../scripts/aide_update_baseline.sh') }}"
+  args:
+    executable: /bin/bash
+  when: aide_update_after_install | default(true) | bool
+  changed_when: true

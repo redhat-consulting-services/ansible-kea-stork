@@ -1,0 +1,23 @@
+---
+- name: Ensure firewalld is installed
+  ansible.builtin.package:
+    name: firewalld
+    state: present
+
+- name: Ensure firewalld is enabled and started
+  ansible.builtin.service:
+    name: firewalld
+    state: started
+    enabled: true
+
+- name: Apply stork firewall rules
+  ansible.builtin.include_tasks: stork.yml
+  when: firewall_role == "stork"
+
+- name: Apply kea firewall rules
+  ansible.builtin.include_tasks: kea.yml
+  when: firewall_role == "kea"
+
+- name: Apply client firewall rules
+  ansible.builtin.include_tasks: client.yml
+  when: firewall_role == "client"

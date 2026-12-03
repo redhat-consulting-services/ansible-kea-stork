@@ -1,0 +1,379 @@
+---
+- name: Install Stork server package
+  ansible.builtin.package:
+    name: "{{ stork_server_package }}"
+    state: present
+  notify: Update AIDE database
+
+# tls_certs may have staged keys as root before this package created stork-server.
+- name: Fix TLS key ownership for stork-server
+  when: tls_enabled | default(false) | bool
+  ansible.builtin.file:
+    path: "{{ tls_certs_dest }}/{{ inventory_hostname }}/{{ item.name }}"
+    owner: root
+    group: stork-server
+    mode: "{{ item.mode }}"
+  loop:
+    - { name: server.crt, mode: "0644" }
+    - { name: server.key, mode: "0640" }
+
+- name: Ensure postgres ansible remote tmp is exec-capable
+  ansible.builtin.file:
+    path: "{{ stork_postgres_remote_tmp }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+
+- name: Check whether Stork database already exists
+  ansible.builtin.command:
+    cmd: psql -tAc "SELECT 1 FROM pg_database WHERE datname='{{ stork_db_name }}'"
+  become: true
+  become_user: postgres
+  vars:
+    ansible_remote_tmp: "{{ stork_postgres_remote_tmp }}"
+  register: stork_db_exists
+  changed_when: false
+  check_mode: false
+
+# stork-tool defaults to TCP localhost; our pg_hba only allows peer on the
+# Unix socket for the postgres OS user (no postgres DB password).
+- name: Create Stork database and user with stork-tool
+  when: stork_db_exists.stdout | trim != "1"
+  ansible.builtin.shell: |
+    set -o pipefail
+    /usr/bin/stork-tool db-create \
+      --db-host "{{ stork_db_socket_dir }}" \
+      --db-port "{{ stork_db_port }}" \
+      --db-name "{{ stork_db_name }}" \
+      --db-user "{{ stork_db_user }}" \
+      --db-maintenance-user postgres \
+      > /tmp/stork-db-create.out 2>&1
+    rc=$?
+    echo "$rc" > /tmp/stork-db-create.rc
+    exit "$rc"
+  args:
+    executable: /bin/bash
+  environment:
+    STORK_DATABASE_PASSWORD: "{{ vault_stork_db_password }}"
+  become: true
+  become_user: postgres
+  vars:
+    ansible_remote_tmp: "{{ stork_postgres_remote_tmp }}"
+  register: stork_db_create
+  changed_when: stork_db_create.rc == 0
+  failed_when: false
+  no_log: true
+
+- name: Read stork-tool db-create output on failure
+  when:
+    - stork_db_exists.stdout | trim != "1"
+    - stork_db_create.rc | default(0) != 0
+  ansible.builtin.slurp:
+    src: /tmp/stork-db-create.out
+  register: stork_db_create_log
+  failed_when: false
+
+- name: Fail if Stork database creation failed
+  when:
+    - stork_db_exists.stdout | trim != "1"
+    - stork_db_create.rc | default(0) != 0
+  ansible.builtin.fail:
+    msg: >-
+      stork-tool db-create failed (rc={{ stork_db_create.rc }}):
+      {{ stork_db_create_log.content | default('') | b64decode
+         if stork_db_create_log is defined and stork_db_create_log.content is defined
+         else '(no output captured)' }}
+
+- name: Assert Stork DB password is set in vault
+  ansible.builtin.assert:
+    that:
+      - vault_stork_db_password is string
+      - vault_stork_db_password | length > 0
+    fail_msg: vault_stork_db_password must be a non-empty string in vault.yml
+  no_log: true
+
+# Always re-sync password (db-create is skipped when DB already exists) and
+# verify the same value over TCP before deploying server.env.
+- name: Ensure Stork database user password matches vault
+  ansible.builtin.shell: |
+    set -euo pipefail
+    err=/tmp/stork-db-password.err
+    rm -f "$err"
+    /usr/bin/python3 <<'PY'
+    import os
+    import traceback
+
+    user = os.environ["STORK_DB_USER"]
+    password = os.environ["STORK_DB_PASSWORD"]
+    dbname = os.environ["STORK_DB_NAME"]
+    socket_dir = os.environ["STORK_DB_SOCKET"]
+    host = os.environ["STORK_DB_HOST"]
+    port = int(os.environ["STORK_DB_PORT"])
+    err_path = os.environ["STORK_DB_ERR"]
+
+    def fail(msg: str) -> None:
+        open(err_path, "w", encoding="utf-8").write(
+            msg.replace(password, "***") if password else msg
+        )
+        raise SystemExit(1)
+
+    if not password:
+        fail("STORK_DB_PASSWORD is empty")
+
+    try:
+        import psycopg2
+        from psycopg2 import sql
+    except Exception as exc:  # noqa: BLE001
+        fail(f"import failed: {exc}\n")
+
+    # Already in sync: the vault password logs in to the app DB.
+    try:
+        psycopg2.connect(
+            dbname=dbname, user=user, password=password, host=host, port=port
+        ).close()
+        print("UNCHANGED")
+        raise SystemExit(0)
+    except psycopg2.Error:
+        pass
+
+    try:
+        admin = psycopg2.connect(dbname="postgres", host=socket_dir)
+        admin.autocommit = True
+        with admin.cursor() as cur:
+            # Store SCRAM verifiers so host … scram-sha-256 in pg_hba works
+            # even when the cluster default is still md5.
+            cur.execute("SET password_encryption = 'scram-sha-256'")
+            cur.execute("SHOW password_encryption;")
+            enc = cur.fetchone()[0]
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [user])
+            if cur.fetchone() is None:
+                cur.execute(
+                    sql.SQL("CREATE ROLE {} WITH LOGIN PASSWORD %s").format(
+                        sql.Identifier(user)
+                    ),
+                    [password],
+                )
+            else:
+                cur.execute(
+                    sql.SQL("ALTER ROLE {} WITH LOGIN PASSWORD %s").format(
+                        sql.Identifier(user)
+                    ),
+                    [password],
+                )
+            cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", [dbname])
+            if cur.fetchone() is None:
+                cur.execute(
+                    sql.SQL("CREATE DATABASE {} OWNER {}").format(
+                        sql.Identifier(dbname), sql.Identifier(user)
+                    )
+                )
+            else:
+                cur.execute(
+                    sql.SQL("ALTER DATABASE {} OWNER TO {}").format(
+                        sql.Identifier(dbname), sql.Identifier(user)
+                    )
+                )
+            cur.execute(
+                sql.SQL("GRANT ALL PRIVILEGES ON DATABASE {} TO {}").format(
+                    sql.Identifier(dbname), sql.Identifier(user)
+                )
+            )
+            cur.execute(
+                "SELECT rolcanlogin, rolpassword IS NOT NULL FROM pg_authid WHERE rolname = %s",
+                [user],
+            )
+            row = cur.fetchone()
+        admin.close()
+
+        if row is None or not row[0] or not row[1]:
+            fail(
+                f"role {user!r} missing login/password after ALTER "
+                f"(canlogin={row[0] if row else None}, has_password={row[1] if row else None})"
+            )
+
+        # Prove the vault password works the same way stork-server will connect
+        # (Unix socket or TCP host from STORK_DATABASE_HOST).
+        try:
+            app = psycopg2.connect(
+                dbname=dbname,
+                user=user,
+                password=password,
+                host=host,
+                port=port,
+            )
+            app.close()
+        except Exception as exc:  # noqa: BLE001
+            fail(
+                f"App DB login failed after password sync "
+                f"(host={host}:{port}, user={user}, password_encryption={enc}): {exc}\n"
+            )
+    except SystemExit:
+        raise
+    except Exception:  # noqa: BLE001
+        fail(traceback.format_exc())
+    PY
+  args:
+    executable: /bin/bash
+  environment:
+    STORK_DB_USER: "{{ stork_db_user }}"
+    STORK_DB_PASSWORD: "{{ vault_stork_db_password }}"
+    STORK_DB_NAME: "{{ stork_db_name }}"
+    STORK_DB_SOCKET: "{{ stork_db_socket_dir }}"
+    STORK_DB_HOST: "{{ stork_db_host }}"
+    STORK_DB_PORT: "{{ stork_db_port | string }}"
+    STORK_DB_ERR: /tmp/stork-db-password.err
+  become: true
+  become_user: postgres
+  vars:
+    ansible_remote_tmp: "{{ stork_postgres_remote_tmp }}"
+  register: stork_db_password_sync
+  changed_when: >-
+    stork_db_password_sync.rc == 0
+    and 'UNCHANGED' not in stork_db_password_sync.stdout
+  failed_when: false
+  no_log: true
+
+- name: Read Stork DB password sync error
+  when: stork_db_password_sync.rc | default(0) != 0
+  ansible.builtin.slurp:
+    src: /tmp/stork-db-password.err
+  register: stork_db_password_err
+  failed_when: false
+
+- name: Fail if Stork DB password sync failed
+  when: stork_db_password_sync.rc | default(0) != 0
+  ansible.builtin.fail:
+    msg: >-
+      Failed to sync/verify Stork DB password (rc={{ stork_db_password_sync.rc }}):
+      {{ stork_db_password_err.content | default('') | b64decode
+         if stork_db_password_err is defined and stork_db_password_err.content is defined
+         else 'no error file' }}
+
+- name: Ensure Stork server hooks directory exists
+  ansible.builtin.file:
+    path: /usr/lib/stork-server/hooks
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure stork-server systemd drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/isc-stork-server.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure stork-server starts after PostgreSQL
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/isc-stork-server.service.d/after-postgresql.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      After=postgresql.service
+      Wants=postgresql.service
+  notify:
+    - Reload systemd
+    - Restart stork-server
+
+- name: Allow stork-server to bind privileged ports (e.g. 443)
+  when: stork_server_bind_capability | default(false) | bool
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/isc-stork-server.service.d/bind-capability.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Service]
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+  notify:
+    - Reload systemd
+    - Restart stork-server
+
+- name: Remove privileged-port capability drop-in when not needed
+  when: not (stork_server_bind_capability | default(false) | bool)
+  ansible.builtin.file:
+    path: /etc/systemd/system/isc-stork-server.service.d/bind-capability.conf
+    state: absent
+  notify:
+    - Reload systemd
+    - Restart stork-server
+
+- name: Deploy Stork server environment file
+  ansible.builtin.template:
+    src: server.env.j2
+    dest: "{{ stork_server_env_path }}"
+    owner: stork-server
+    group: stork-server
+    mode: "0640"
+  notify: Restart stork-server
+  no_log: true
+
+- name: Apply stork-server unit and environment changes before health check
+  ansible.builtin.meta: flush_handlers
+
+- name: Ensure Stork server is enabled and started
+  ansible.builtin.service:
+    name: "{{ stork_server_service }}"
+    state: started
+    enabled: true
+
+- name: Wait for Stork REST API to become ready
+  ansible.builtin.uri:
+    url: "{{ tls_url_scheme | default('http') }}://127.0.0.1:{{ stork_ui_port }}/api/version"
+    method: GET
+    status_code: [200, 401]
+    validate_certs: "{{ tls_enabled | default(false) | bool }}"
+    ca_path: "{{ (tls_certs_dest ~ '/ca.crt') if (tls_enabled | default(false) | bool) else omit }}"
+  register: stork_api_ready
+  until: stork_api_ready.status in [200, 401]
+  retries: "{{ stork_server_wait_retries }}"
+  delay: "{{ stork_server_wait_delay }}"
+  changed_when: false
+  failed_when: false
+
+- name: Collect stork-server diagnostics when API is not ready
+  when: stork_api_ready.status | default(-1) not in [200, 401]
+  ansible.builtin.shell: |
+    set -e
+    echo "=== systemctl status {{ stork_server_service }} ==="
+    systemctl status "{{ stork_server_service }}" --no-pager -l || true
+    echo "=== journalctl -u {{ stork_server_service }} -n 80 ==="
+    journalctl -u "{{ stork_server_service }}" -n 80 --no-pager || true
+    echo "=== ss listen {{ stork_ui_port }} ==="
+    ss -lntp | grep -E ':{{ stork_ui_port }}\s' || true
+  args:
+    executable: /bin/bash
+  register: stork_server_diag
+  changed_when: false
+
+- name: Fail if Stork REST API did not become ready
+  when: stork_api_ready.status | default(-1) not in [200, 401]
+  ansible.builtin.fail:
+    msg: >-
+      Stork REST API not ready on {{ tls_url_scheme | default('http') }}://127.0.0.1:{{ stork_ui_port }}
+      (status={{ stork_api_ready.status | default(-1) }}).
+      Diagnostics:
+      {{ stork_server_diag.stdout | default('(none)') }}
+
+- name: Ensure default admin password is changed
+  when: stork_admin_password_manage | default(true) | bool
+  ansible.builtin.include_tasks: admin_password.yml
+
+- name: Capture Stork server token for agent registration
+  ansible.builtin.include_tasks: server_token.yml
+
+- name: Remind cleartext UI URL and HSTS pitfall
+  when: not (tls_enabled | default(false) | bool)
+  ansible.builtin.debug:
+    msg: >-
+      Stork UI is cleartext at http://{{ mgmt_ip | default(ansible_host) }}:{{ stork_ui_port }}
+      — login with vault_stork_admin_password (not admin/admin after site.yml).
+      Stork always sends Strict-Transport-Security; after any prior HTTPS visit
+      (or even the first HTTP response), browsers force HTTPS and login fails.
+      Clear HSTS for this host (chrome://net-internals/#hsts) or enable tls_enabled.

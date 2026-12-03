@@ -1,0 +1,29 @@
+---
+# Clock sync + skew pre-flight. Runs first in site.yml: Stork's gRPC mTLS certs,
+# RHSM, Kea HA (>60 s skew = HA terminated) and our TLS CA all break on bad clocks.
+# Disconnected sites: STIG/site-baseline remediation rewrites chrony.conf with servers that
+# are usually unreachable, so set time_sync_servers to your internal source.
+
+# Internal NTP servers. Non-empty: other server/pool lines in /etc/chrony.conf are
+# commented out and these are written instead. Empty: chrony.conf servers untouched.
+time_sync_servers: []
+# DISA STIG wants maxpoll 16 on server lines (chronyd_or_ntpd_set_maxpoll).
+time_sync_server_options: "iburst maxpoll 16"
+
+# KVM guests: read the (NTP-synced) hypervisor clock via /dev/ptp0 (ptp_kvm).
+# No network/firewall/NTP-ACL dependency. Not available on UTM/macOS (HVF, not KVM).
+time_sync_kvm_ptp_refclock: false
+
+# Step (not slew) large offsets on the first updates after chronyd starts.
+# Without it a 2 h offset is slewed at <=0.083 % ≈ months.
+time_sync_makestep: "1.0 3"
+
+# Seconds to wait for chrony to sync after config changes (chronyc waitsync).
+time_sync_wait_seconds: 60
+
+# Pre-flight: max allowed |host clock - controller clock| (seconds), on top of
+# the measured round-trip uncertainty. The controller is the reference: it also
+# issues the lab TLS CA, so keep it synced.
+time_sync_max_skew_seconds: 2
+# Also fail when chrony reports the host as not synchronized (no usable source).
+time_sync_require_synchronized: false

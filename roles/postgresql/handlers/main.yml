@@ -1,0 +1,25 @@
+---
+- name: Restart postgresql
+  ansible.builtin.service:
+    name: "{{ postgresql_service }}"
+    state: restarted
+
+# stork-server keeps pooled DB connections; after a PostgreSQL restart they are
+# dead ("broken pipe") and logins/API calls fail until stork-server restarts.
+# try-restart: only if it is installed and running (no-op on first deploy).
+- name: Restart stork-server after PostgreSQL restart
+  listen: Restart postgresql
+  ansible.builtin.shell: |
+    if systemctl cat isc-stork-server >/dev/null 2>&1; then
+      systemctl try-restart isc-stork-server
+    fi
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Update AIDE database
+  ansible.builtin.shell: "{{ lookup('file', playbook_dir ~ '/../scripts/aide_update_baseline.sh') }}"
+  args:
+    executable: /bin/bash
+  when: aide_update_after_install | default(true) | bool
+  changed_when: true

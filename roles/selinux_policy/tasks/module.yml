@@ -1,0 +1,27 @@
+---
+- name: Copy SELinux module source {{ selinux_module.name }}
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../../files/selinux/{{ selinux_module.te_file }}"
+    dest: "{{ selinux_policy_build_dir }}/{{ selinux_module.te_file }}"
+    owner: root
+    group: root
+    mode: "0640"
+  register: selinux_te_copy
+
+
+- name: Compile SELinux module {{ selinux_module.name }}
+  ansible.builtin.command:
+    cmd: make -f /usr/share/selinux/devel/Makefile {{ selinux_module.name }}.pp
+    chdir: "{{ selinux_policy_build_dir }}"
+  when: selinux_te_copy.changed or not ansible_check_mode
+  register: selinux_compile
+  changed_when: selinux_compile.rc == 0
+
+- name: Load SELinux module {{ selinux_module.name }}
+  ansible.builtin.command:
+    cmd: semodule -i {{ selinux_policy_build_dir }}/{{ selinux_module.name }}.pp
+  register: selinux_load
+  changed_when: "'Already loaded' not in (selinux_load.stderr | default(''))"
+  failed_when:
+    - selinux_load.rc != 0
+    - "'Already loaded' not in (selinux_load.stderr | default(''))"

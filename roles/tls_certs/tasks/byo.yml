@@ -1,0 +1,44 @@
+---
+- name: Build required BYO PEM paths from inventory
+  run_once: true
+  ansible.builtin.set_fact:
+    tls_byo_pem_paths: >-
+      {{
+        ['ca.crt', 'clients/stork-agent.crt', 'clients/stork-agent.key']
+        + (
+          (groups['stork_servers'] | default([]) + groups['kea'] | default([]))
+          | map('regex_replace', '^(.*)$', '\1/server.crt')
+          | list
+        )
+        + (
+          (groups['stork_servers'] | default([]) + groups['kea'] | default([]))
+          | map('regex_replace', '^(.*)$', '\1/server.key')
+          | list
+        )
+      }}
+
+- name: Assert BYO TLS layout on controller
+  run_once: true
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_connection: local
+    ansible_become: false
+    ansible_become_password: ""
+  ansible.builtin.stat:
+    path: "{{ tls_certs_src }}/{{ item }}"
+  loop: "{{ tls_byo_pem_paths }}"
+  register: tls_byo_stats
+
+- name: Fail when BYO PEMs are missing
+  run_once: true
+  when: tls_byo_stats.results | selectattr('stat.exists') | list | length < (tls_byo_stats.results | length)
+  ansible.builtin.fail:
+    msg: >-
+      tls_cert_source=byo but PEMs missing under {{ tls_certs_src }}.
+      Required for this inventory: {{ tls_byo_pem_paths | join(', ') }}.
+      See files/tls/README.md and docs/TLS-PKI.md.
+
+- name: Point deploy source at BYO tree
+  ansible.builtin.set_fact:
+    tls_deploy_src: "{{ tls_certs_src }}"

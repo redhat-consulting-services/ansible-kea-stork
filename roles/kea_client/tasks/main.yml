@@ -1,0 +1,5 @@
+---
+- name: Install perfdhcp client package
+  ansible.builtin.package:
+    name: "{{ kea_client_packages }}"
+    state: present

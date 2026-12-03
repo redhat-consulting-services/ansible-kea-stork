@@ -1,0 +1,15 @@
+---
+# Run OpenSCAP before and after site.yml; fail on CIS/STIG regressions.
+# Typical usage:
+#   ansible-playbook playbooks/compliance.yml -e compliance_phase=before
+#   ansible-playbook playbooks/site.yml
+#   ansible-playbook playbooks/compliance.yml -e compliance_phase=after
+#
+# Profiles come from inventory `openscap_profiles` (CIS L2 + DISA STIG by default).
+- name: OpenSCAP CIS Level 2 and DISA STIG compliance check
+  hosts: stork_servers:kea:dhcp_clients
+  gather_facts: true
+  vars:
+    compliance_mode: evaluate
+  roles:
+    - role: compliance_check

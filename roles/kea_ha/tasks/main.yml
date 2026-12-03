@@ -1,0 +1,80 @@
+---
+# Validates HA inventory/vars before kea_dhcp4 renders the config.
+# Single-node: kea_ha_enabled false (auto when groups['kea'] has <2 hosts).
+- name: Skip HA validation on single-node deployments
+  when: not (kea_ha_enabled | bool)
+  ansible.builtin.debug:
+    msg: >-
+      kea_ha_enabled is false on {{ inventory_hostname }} —
+      deploying without libdhcp_ha. Add a second host to group kea
+      (and set kea_ha_role / kea_ha_this_server_name) to enable HA later.
+
+- name: Validate Kea HA configuration
+  when: kea_ha_enabled | bool
+  block:
+    - name: Initialize HA peers list
+      ansible.builtin.set_fact:
+        kea_ha_peers: []
+
+    - name: Append each kea inventory host as an HA peer
+      ansible.builtin.set_fact:
+        kea_ha_peers: >-
+          {{
+            kea_ha_peers + [{
+              'name': hostvars[item].kea_ha_this_server_name | default(item),
+              'url': (
+                tls_url_scheme ~ '://'
+                ~ hostvars[item].dhcp_ip ~ ':'
+                ~ (kea_ha_dedicated_port | string) ~ '/'
+              ),
+              'role': hostvars[item].kea_ha_role | default('standby'),
+              'auto_failover': true
+            }]
+          }}
+      loop: "{{ groups['kea'] }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Assert Kea HA identity is set on this host
+      ansible.builtin.assert:
+        that:
+          - kea_ha_this_server_name is defined
+          - kea_ha_this_server_name | length > 0
+          - kea_ha_role is defined
+          - kea_ha_role in ["primary", "standby"]
+          - kea_ha_peers | length >= 2
+        fail_msg: >-
+          Host {{ inventory_hostname }} is missing Kea HA variables
+          (kea_ha_this_server_name, kea_ha_role) or group kea has fewer
+          than 2 hosts. For a single Kea server leave only one host in
+          group kea, or set kea_ha_enabled: false.
+
+    - name: Assert this-server-name appears in peers list
+      ansible.builtin.assert:
+        that:
+          - kea_ha_this_server_name in (kea_ha_peers | map(attribute='name') | list)
+        fail_msg: >-
+          kea_ha_this_server_name {{ kea_ha_this_server_name }} not found in kea_ha_peers.
+
+    - name: Assert HA dedicated port differs from control HTTP port
+      ansible.builtin.assert:
+        that:
+          - kea_ha_dedicated_port | int != kea_control_http_port | int
+        fail_msg: HA dedicated listener port must differ from Kea control HTTP port.
+
+    - name: Assert peer URLs use dedicated HA port
+      ansible.builtin.assert:
+        that:
+          - (kea_ha_dedicated_port | string) in item.url
+        fail_msg: "Peer URL {{ item.url }} must use port {{ kea_ha_dedicated_port }}"
+      loop: "{{ kea_ha_peers }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Assert peer dhcp_ip is set
+      ansible.builtin.assert:
+        that:
+          - hostvars[item].dhcp_ip is defined
+          - hostvars[item].dhcp_ip | length > 0
+        fail_msg: "Host {{ item }} in group kea needs dhcp_ip for HA peer URL"
+      loop: "{{ groups['kea'] }}"

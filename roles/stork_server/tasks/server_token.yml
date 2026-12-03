@@ -1,0 +1,68 @@
+---
+# Always export from the live DB. vault_stork_server_token is ignored here —
+# it goes stale after uninstall/DB wipe and causes "provided server token is wrong".
+# Agents also re-export at register time (roles/stork_agent).
+#
+# Stork 2.4+: cert-export -f srvtkn (not db-show-server-token).
+# Write to a file (-o) so we get the raw token, not logrus-wrapped stdout.
+- name: Retrieve Stork server token via stork-tool
+  block:
+    - name: Export Stork server token with stork-tool cert-export
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/stork-tool
+          - cert-export
+          - --db-host
+          - "{{ stork_db_host }}"
+          - --db-port
+          - "{{ stork_db_port | string }}"
+          - --db-name
+          - "{{ stork_db_name }}"
+          - --db-user
+          - "{{ stork_db_user }}"
+          - -f
+          - srvtkn
+          - -o
+          - /tmp/stork-srvtkn.token
+      environment:
+        STORK_DATABASE_PASSWORD: "{{ vault_stork_db_password }}"
+      register: stork_token_cmd
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Fail if stork-tool server token export failed
+      when: stork_token_cmd.rc | default(0) != 0
+      ansible.builtin.fail:
+        msg: >-
+          stork-tool cert-export -f srvtkn failed (rc={{ stork_token_cmd.rc }}).
+          stderr: {{ stork_token_cmd.stderr | default('') }}
+          stdout: {{ stork_token_cmd.stdout | default('') }}
+
+    - name: Read exported Stork server token file
+      ansible.builtin.slurp:
+        src: /tmp/stork-srvtkn.token
+      register: stork_token_file
+      no_log: true
+
+    - name: Set stork_server_token fact from stork-tool
+      ansible.builtin.set_fact:
+        stork_server_token: "{{ stork_token_file.content | b64decode | trim }}"
+      no_log: true
+
+    - name: Remove temporary server token file
+      ansible.builtin.file:
+        path: /tmp/stork-srvtkn.token
+        state: absent
+      changed_when: false
+      no_log: true
+
+- name: Assert server token is available for agents
+  ansible.builtin.assert:
+    that:
+      - stork_server_token is defined
+      - stork_server_token | length > 0
+    fail_msg: >-
+      Could not obtain Stork server token via stork-tool cert-export -f srvtkn.
+      Ensure stork-server completed first boot (certs/token generated).
+      Leave vault_stork_server_token empty — a saved token goes stale after DB wipe.

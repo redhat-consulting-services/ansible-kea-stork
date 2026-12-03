@@ -1,0 +1,171 @@
+---
+- name: Assert target architecture has vendored RPMs
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] in ["aarch64", "x86_64"]
+    fail_msg: >-
+      Unsupported architecture {{ ansible_facts['architecture'] }}.
+      Vendored RPMs exist for aarch64 and x86_64 under files/rpms/.
+
+- name: Ensure local RPM and GPG directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ isc_rpm_target_dir }}"
+    - "{{ repos_gpg_dir }}"
+
+- name: Install ISC Kea GPG key
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../files/gpg/{{ kea_repo_gpgkey_file }}"
+    dest: "{{ repos_gpg_dir }}/{{ kea_repo_gpgkey_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install ISC Stork GPG key
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../files/gpg/{{ stork_repo_gpgkey_file }}"
+    dest: "{{ repos_gpg_dir }}/{{ stork_repo_gpgkey_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install EPEL GPG key (vendored log4cplus only — not the EPEL repo)
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../files/gpg/{{ epel_repo_gpgkey_file }}"
+    dest: "{{ repos_gpg_dir }}/{{ epel_repo_gpgkey_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Import Kea GPG key into RPM
+  ansible.builtin.rpm_key:
+    key: "{{ repos_gpg_dir }}/{{ kea_repo_gpgkey_file }}"
+    state: present
+
+- name: Import Stork GPG key into RPM
+  ansible.builtin.rpm_key:
+    key: "{{ repos_gpg_dir }}/{{ stork_repo_gpgkey_file }}"
+    state: present
+
+- name: Import EPEL GPG key into RPM
+  ansible.builtin.rpm_key:
+    key: "{{ repos_gpg_dir }}/{{ epel_repo_gpgkey_file }}"
+    state: present
+
+- name: Find vendored RPMs for this architecture on the controller
+  ansible.builtin.find:
+    paths: "{{ isc_rpm_controller_dir }}/{{ ansible_facts['architecture'] }}"
+    patterns: "*.rpm"
+  delegate_to: localhost
+  connection: local
+  become: false
+  vars:
+    ansible_become: false
+  register: repos_controller_rpms
+
+- name: Fail when no RPMs are vendored for this architecture
+  ansible.builtin.fail:
+    msg: >-
+      No RPMs under {{ isc_rpm_controller_dir }}/{{ ansible_facts['architecture'] }}.
+      Run: python3 scripts/fetch_rpms.py
+  when: repos_controller_rpms.matched | int == 0
+
+# Use copy (not synchronize): CIS password-sudo cannot drive rsync's nested sudo.
+- name: Copy vendored RPMs to the target
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "{{ isc_rpm_target_dir }}/{{ item.path | basename }}"
+    owner: root
+    group: root
+    mode: "0640"
+  loop: "{{ repos_controller_rpms.files }}"
+  register: repos_rpm_copy
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+- name: Find RPMs currently on the target
+  ansible.builtin.find:
+    paths: "{{ isc_rpm_target_dir }}"
+    patterns: "*.rpm"
+  register: repos_target_rpms
+
+- name: Remove stale RPMs not in the vendored set
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ repos_target_rpms.files }}"
+  register: repos_rpm_stale
+  when: >-
+    (item.path | basename)
+    not in (repos_controller_rpms.files | map(attribute='path') | map('basename') | list)
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+- name: Install createrepo_c for local metadata
+  ansible.builtin.package:
+    name: createrepo_c
+    state: present
+
+- name: Check for existing local repo metadata
+  ansible.builtin.stat:
+    path: "{{ isc_rpm_target_dir }}/repodata/repomd.xml"
+  register: repos_repomd
+
+- name: Generate createrepo metadata for local ISC RPMs
+  when: >-
+    repos_rpm_copy is changed
+    or repos_rpm_stale is changed
+    or not repos_repomd.stat.exists
+  ansible.builtin.command:
+    cmd: createrepo_c --update {{ isc_rpm_target_dir }}
+  register: repos_createrepo
+  changed_when: true
+
+- name: Install local file:// yum repository definition
+  ansible.builtin.template:
+    src: isc-local.repo.j2
+    dest: "/etc/yum.repos.d/{{ isc_local_repo_name }}.repo"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Update dnf cache
+
+- name: Flush handlers so local repo metadata is available
+  ansible.builtin.meta: flush_handlers
+
+- name: Dependency check — resolve full package set without installing
+  when:
+    - repos_dependency_check | bool
+    - repos_packages | length > 0
+  block:
+    - name: Run dnf install --assumeno for required packages
+      ansible.builtin.command:
+        cmd: >-
+          dnf install --assumeno --setopt=install_weak_deps=False
+          {{ repos_packages | join(' ') }}
+      register: repos_depcheck
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # --assumeno aborts with rc!=0 even when the transaction resolves successfully.
+    - name: Fail when package dependencies cannot be resolved
+      ansible.builtin.fail:
+        msg: >-
+          Unresolved dependencies for {{ inventory_hostname }}.
+          ISC + vendored deps (e.g. log4cplus) come from the local file:// repo;
+          other RHEL packages from BaseOS/AppStream. If log4cplus is missing, run:
+          python3 scripts/fetch_rpms.py
+          Packages: {{ repos_packages | join(', ') }}.
+          dnf output:
+          {{ repos_depcheck.stdout }}
+          {{ repos_depcheck.stderr }}
+      when: >-
+        'Dependencies resolved' not in repos_depcheck.stdout
+        and 'Nothing to do.' not in repos_depcheck.stdout
+

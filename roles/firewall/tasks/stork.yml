@@ -1,0 +1,64 @@
+---
+- name: Assert Stork UI allow-list is configured
+  ansible.builtin.assert:
+    that:
+      - stork_ui_allowed_cidrs is iterable
+      - stork_ui_allowed_cidrs | length > 0
+    fail_msg: >-
+      stork_ui_allowed_cidrs must list at least one IPv4 CIDR
+      (default is [0.0.0.0/0]). Set specific CIDRs to restrict access.
+
+- name: Detect allow-any Stork UI source
+  ansible.builtin.set_fact:
+    stork_ui_allow_any: >-
+      {{
+        stork_ui_allowed_cidrs
+        | map('string')
+        | select('match', '^0\\.0\\.0\\.0/0$')
+        | list
+        | length > 0
+      }}
+
+# firewalld rejects source address="0.0.0.0/0" in rich rules — open the port instead.
+- name: Allow Stork UI from any source (0.0.0.0/0)
+  when: stork_ui_allow_any | bool
+  ansible.posix.firewalld:
+    port: "{{ stork_ui_port }}/tcp"
+    permanent: true
+    immediate: true
+    state: enabled
+    zone: "{{ firewall_mgmt_zone }}"
+  notify: Reload firewalld
+
+- name: Allow Stork UI from configured networks
+  when: not (stork_ui_allow_any | bool)
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4"
+      source address="{{ item }}"
+      port port="{{ stork_ui_port }}" protocol="tcp"
+      accept
+    permanent: true
+    immediate: true
+    state: enabled
+    zone: "{{ firewall_mgmt_zone }}"
+  loop: "{{ stork_ui_allowed_cidrs }}"
+  loop_control:
+    label: "{{ item }}"
+  notify: Reload firewalld
+
+# Kea host reservations DB (PostgreSQL on this host): Kea nodes' mgmt IPs only.
+- name: Allow PostgreSQL from Kea nodes only (hosts DB)
+  when: kea_hosts_db_enabled | default(false) | bool
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4"
+      source address="{{ hostvars[item].mgmt_ip }}"
+      port port="{{ kea_hosts_db_port | default(5432) }}" protocol="tcp"
+      accept
+    permanent: true
+    immediate: true
+    state: enabled
+    zone: "{{ firewall_mgmt_zone }}"
+  loop: "{{ groups['kea'] | default([]) }}"
+  notify: Reload firewalld

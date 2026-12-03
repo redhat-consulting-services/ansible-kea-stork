@@ -1,0 +1,58 @@
+---
+- name: Find NetworkManager connection UUID for dhcp interface
+  when: dhcp_interface is defined and (dhcp_interface | length) > 0
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - -t
+      - -f
+      - UUID,DEVICE
+      - connection
+      - show
+      - --active
+  register: uninstall_nm_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Set dhcp interface NM UUID for unbind
+  when: dhcp_interface is defined and (dhcp_interface | length) > 0
+  ansible.builtin.set_fact:
+    uninstall_dhcp_nm_uuid: >-
+      {{
+        (
+          (uninstall_nm_active.stdout_lines | default([]))
+          | map('split', ':')
+          | selectattr('1', 'defined')
+          | selectattr('1', 'equalto', dhcp_interface)
+          | map(attribute='0')
+          | list
+          + ['']
+        ) | first
+      }}
+
+- name: Clear NetworkManager connection.zone on dhcp interface
+  when:
+    - uninstall_dhcp_nm_uuid is defined
+    - uninstall_dhcp_nm_uuid | length > 0
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - connection
+      - modify
+      - uuid
+      - "{{ uninstall_dhcp_nm_uuid }}"
+      - connection.zone
+      - ""
+  failed_when: false
+
+- name: Unbind dhcp interface from dhcp firewalld zone
+  when: dhcp_interface is defined and (dhcp_interface | length) > 0
+  ansible.posix.firewalld:
+    zone: "{{ firewall_dhcp_zone | default('dhcp') }}"
+    interface: "{{ dhcp_interface }}"
+    permanent: true
+    immediate: true
+    state: disabled
+  failed_when: false
+  notify: Reload firewalld

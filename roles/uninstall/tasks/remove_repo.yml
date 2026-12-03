@@ -1,0 +1,20 @@
+---
+- name: Remove ISC local yum repo file
+  ansible.builtin.file:
+    path: "/etc/yum.repos.d/{{ isc_local_repo_name }}.repo"
+    state: absent
+
+- name: Remove vendored RPM cache directory
+  ansible.builtin.file:
+    path: "{{ isc_rpm_target_dir }}"
+    state: absent
+
+- name: Remove staged GPG key files
+  when: uninstall_remove_gpg_files | bool
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/pki/rpm-gpg/{{ kea_repo_gpgkey_file | default('isc-kea-3-0.asc') }}"
+    - "/etc/pki/rpm-gpg/{{ stork_repo_gpgkey_file | default('isc-stork.asc') }}"
+    - "/etc/pki/rpm-gpg/{{ epel_repo_gpgkey_file | default('RPM-GPG-KEY-EPEL-9') }}"

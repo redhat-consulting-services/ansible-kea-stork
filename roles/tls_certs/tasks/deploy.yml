@@ -1,0 +1,123 @@
+---
+- name: Set PEM source directory for deploy
+  ansible.builtin.set_fact:
+    tls_deploy_src: "{{ tls_deploy_src | default(tls_ca_state_dir) }}"
+
+- name: Ensure TLS destination directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ tls_certs_dest }}"
+    - "{{ tls_certs_dest }}/{{ inventory_hostname }}"
+    - "{{ tls_certs_dest }}/clients"
+
+# Package roles create these groups; tls_certs runs earlier on first install.
+- name: Resolve intended TLS key group name
+  ansible.builtin.set_fact:
+    tls_key_group_name: >-
+      {{
+        'kea'
+        if inventory_hostname in (groups['kea'] | default([]))
+        else 'stork-server'
+      }}
+
+- name: Look up TLS key group
+  when: >-
+    inventory_hostname in (groups['stork_servers'] | default([]))
+    or inventory_hostname in (groups['kea'] | default([]))
+  ansible.builtin.getent:
+    database: group
+    key: "{{ tls_key_group_name }}"
+    fail_key: false
+
+- name: Resolve TLS key group for this host
+  ansible.builtin.set_fact:
+    tls_key_group: >-
+      {{
+        tls_key_group_name
+        if (ansible_facts['getent_group'] | default({})).get(tls_key_group_name)
+        else 'root'
+      }}
+
+# Stork/Kea read PEMs at process start — restart when CA or leaf material changes.
+- name: Resolve TLS consumer services for this host
+  when: (tls_restart_services | default([]) | length) == 0
+  ansible.builtin.set_fact:
+    tls_restart_services: >-
+      {{
+        (
+          [tls_stork_server_service]
+          if inventory_hostname in (groups['stork_servers'] | default([]))
+          else []
+        )
+        + (
+          [tls_kea_service, tls_stork_agent_service]
+          if inventory_hostname in (groups['kea'] | default([]))
+          else []
+        )
+      }}
+
+- name: Install lab CA certificate
+  ansible.builtin.copy:
+    src: "{{ tls_deploy_src }}/ca.crt"
+    dest: "{{ tls_certs_dest }}/ca.crt"
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Update CA trust
+    - Restart TLS consumers
+
+# Private/self-signed CAs stay under tls_certs_dest only. Remove a leftover
+# anchor from older runs that called update-ca-trust.
+- name: Remove CA from OS trust anchors when not installing system trust
+  when: not (tls_install_os_trust | default(false) | bool)
+  ansible.builtin.file:
+    path: "/etc/pki/ca-trust/source/anchors/{{ tls_ca_trust_filename }}"
+    state: absent
+  register: tls_os_trust_removed
+  notify: Run update-ca-trust
+
+- name: Install host server certificate and key
+  when: >-
+    inventory_hostname in (groups['stork_servers'] | default([]))
+    or inventory_hostname in (groups['kea'] | default([]))
+  ansible.builtin.copy:
+    src: "{{ tls_deploy_src }}/{{ inventory_hostname }}/{{ item.name }}"
+    dest: "{{ tls_certs_dest }}/{{ inventory_hostname }}/{{ item.name }}"
+    owner: root
+    group: "{{ tls_key_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { name: server.crt, mode: "0644" }
+    - { name: server.key, mode: "0640" }
+  notify: Restart TLS consumers
+
+# stork_agent later sets group stork-agent; match it once the group exists
+# so the two roles don't flip ownership (and restart the agent) every run.
+- name: Look up stork-agent group
+  when: inventory_hostname in (groups['kea'] | default([]))
+  ansible.builtin.getent:
+    database: group
+    key: stork-agent
+    fail_key: false
+
+- name: Stage stork-agent client certificate on Kea hosts
+  when: inventory_hostname in (groups['kea'] | default([]))
+  ansible.builtin.copy:
+    src: "{{ tls_deploy_src }}/clients/{{ item.name }}"
+    dest: "{{ tls_certs_dest }}/clients/{{ item.name }}"
+    owner: root
+    group: "{{ 'stork-agent' if (ansible_facts['getent_group'] | default({})).get('stork-agent') else 'root' }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { name: stork-agent.crt, mode: "0644" }
+    - { name: stork-agent.key, mode: "0640" }
+  notify: Restart TLS consumers
+
+- name: Flush handlers so new PEMs are loaded before later roles
+  ansible.builtin.meta: flush_handlers

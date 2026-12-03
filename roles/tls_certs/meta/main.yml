@@ -1,0 +1,5 @@
+---
+galaxy_info:
+  role_name: tls_certs
+  description: Lab CA / BYO PEMs for Stork HTTPS and Kea TLS
+dependencies: []

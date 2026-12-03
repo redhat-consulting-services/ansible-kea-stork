@@ -1,0 +1,98 @@
+---
+# firewalld permanent ifcfg binding is overridden at runtime by NetworkManager
+# when connection.zone is unset (falls back to the default zone, usually public).
+- name: Find NetworkManager connection UUID for dhcp interface
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - -t
+      - -f
+      - UUID,DEVICE
+      - connection
+      - show
+      - --active
+  register: firewall_nm_active_conns
+  changed_when: false
+  check_mode: false
+
+- name: Set dhcp interface NM UUID
+  ansible.builtin.set_fact:
+    firewall_dhcp_nm_uuid: >-
+      {{
+        (
+          firewall_nm_active_conns.stdout_lines
+          | map('split', ':')
+          | selectattr('1', 'defined')
+          | selectattr('1', 'equalto', dhcp_interface)
+          | map(attribute='0')
+          | list
+          + ['']
+        ) | first
+      }}
+
+- name: Read NetworkManager zone for dhcp interface connection
+  when: firewall_dhcp_nm_uuid | length > 0
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - -g
+      - connection.zone
+      - connection
+      - show
+      - uuid
+      - "{{ firewall_dhcp_nm_uuid }}"
+  register: firewall_dhcp_nm_zone
+  changed_when: false
+  check_mode: false
+
+- name: Set NetworkManager connection.zone for dhcp interface
+  when:
+    - firewall_dhcp_nm_uuid | length > 0
+    - (firewall_dhcp_nm_zone.stdout | default('') | trim) != firewall_dhcp_zone
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - connection
+      - modify
+      - uuid
+      - "{{ firewall_dhcp_nm_uuid }}"
+      - connection.zone
+      - "{{ firewall_dhcp_zone }}"
+  register: firewall_nm_zone_changed
+
+- name: Bind dhcp interface to dhcp firewalld zone
+  ansible.posix.firewalld:
+    zone: "{{ firewall_dhcp_zone }}"
+    interface: "{{ dhcp_interface }}"
+    permanent: true
+    immediate: true
+    state: enabled
+  notify: Reload firewalld
+
+# Apply permanent zone XML + NM zone together so eth1 does not bounce back to public.
+- name: Flush firewalld reload before reapplying NM zone
+  ansible.builtin.meta: flush_handlers
+
+- name: Reapply NetworkManager config so dhcp zone is active
+  when: firewall_dhcp_nm_uuid | length > 0
+  ansible.builtin.command:
+    argv:
+      - nmcli
+      - device
+      - reapply
+      - "{{ dhcp_interface }}"
+  register: firewall_nm_reapply
+  changed_when: >-
+    firewall_nm_zone_changed is defined
+    and firewall_nm_zone_changed is changed
+  failed_when: false
+
+- name: Verify dhcp interface is in dhcp firewalld zone
+  ansible.builtin.command:
+    argv:
+      - firewall-cmd
+      - --get-zone-of-interface={{ dhcp_interface }}
+  register: firewall_dhcp_iface_zone
+  changed_when: false
+  check_mode: false
+  failed_when: firewall_dhcp_iface_zone.stdout | trim != firewall_dhcp_zone

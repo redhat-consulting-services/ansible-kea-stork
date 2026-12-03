@@ -1,0 +1,9 @@
+---
+profile: production
+exclude_paths:
+  - collections/
+  - offline_bundle/
+  - reports/
+skip_list: []
+use_default_rules: true
+offline: true

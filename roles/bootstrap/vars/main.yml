@@ -1,0 +1,7 @@
+---
+bootstrap_hostname_fqdn: >-
+  {{
+    (kea_hostname ~ '.' ~ kea_domain)
+    if (kea_domain | default('') | length > 0 and '.' not in kea_hostname)
+    else kea_hostname
+  }}

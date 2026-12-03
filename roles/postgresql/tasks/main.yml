@@ -1,0 +1,184 @@
+---
+- name: Install PostgreSQL server packages
+  ansible.builtin.package:
+    name:
+      - "{{ postgresql_package }}"
+      - postgresql
+      - postgresql-contrib
+      - python3-psycopg2
+      - glibc-langpack-en
+    state: present
+  notify: Update AIDE database
+
+- name: Check whether PostgreSQL data directory is initialized
+  ansible.builtin.stat:
+    path: "{{ postgresql_data_dir }}/PG_VERSION"
+  register: postgresql_pg_version
+
+# RHEL cloud images / failed prior runs leave residuals (e.g. data/log) that
+# make postgresql-setup --initdb fail with "File exists".
+- name: Clear uninitialized PostgreSQL data directory residuals
+  when: not postgresql_pg_version.stat.exists
+  block:
+    - name: Remove uninitialized data directory
+      ansible.builtin.file:
+        path: "{{ postgresql_data_dir }}"
+        state: absent
+
+    - name: Recreate empty PostgreSQL data directory
+      ansible.builtin.file:
+        path: "{{ postgresql_data_dir }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0700"
+
+- name: Create exec-capable temp directory for initdb
+  ansible.builtin.file:
+    path: "{{ postgresql_tmpdir }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+
+- name: Initialize PostgreSQL database cluster
+  when: not postgresql_pg_version.stat.exists
+  block:
+    - name: Run postgresql-setup --initdb
+      ansible.builtin.command:
+        cmd: postgresql-setup --initdb
+      environment:
+        TMPDIR: "{{ postgresql_tmpdir }}"
+        TMP: "{{ postgresql_tmpdir }}"
+        TEMP: "{{ postgresql_tmpdir }}"
+        LANG: "{{ postgresql_locale }}"
+        LC_ALL: "{{ postgresql_locale }}"
+        PGSETUP_INITDB_OPTIONS: "--locale={{ postgresql_locale }}"
+      register: postgresql_initdb
+      changed_when: postgresql_initdb.rc == 0
+      failed_when: false
+      notify: Restart postgresql
+
+    - name: Read initdb log when initialization failed
+      ansible.builtin.slurp:
+        src: /var/lib/pgsql/initdb_postgresql.log
+      register: postgresql_initdb_log
+      when: postgresql_initdb.rc != 0
+      failed_when: false
+
+    - name: Fail with initdb log contents
+      ansible.builtin.fail:
+        msg: >-
+          postgresql-setup --initdb failed (rc={{ postgresql_initdb.rc }}).
+          stderr: {{ postgresql_initdb.stderr | default('') }}
+          log: {{ (postgresql_initdb_log.content | default('') | b64decode)
+            if postgresql_initdb_log is defined and postgresql_initdb_log.content is defined
+            else '(no initdb_postgresql.log)' }}
+      when: postgresql_initdb.rc != 0
+
+- name: Configure PostgreSQL to listen on localhost only
+  ansible.builtin.lineinfile:
+    path: "{{ postgresql_data_dir }}/postgresql.conf"
+    regexp: "^#?listen_addresses\\s*="
+    line: "listen_addresses = '{{ postgresql_listen_addresses }}'"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: Restart postgresql
+
+- name: Configure PostgreSQL port
+  ansible.builtin.lineinfile:
+    path: "{{ postgresql_data_dir }}/postgresql.conf"
+    regexp: "^#?port\\s*="
+    line: "port = {{ postgresql_port }}"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: Restart postgresql
+
+# pg_hba uses scram-sha-256 for host; stored passwords must be SCRAM verifiers.
+# RHEL often defaults password_encryption to md5, which then fails TCP auth.
+- name: Configure PostgreSQL password_encryption for SCRAM
+  ansible.builtin.lineinfile:
+    path: "{{ postgresql_data_dir }}/postgresql.conf"
+    regexp: "^#?password_encryption\\s*="
+    line: "password_encryption = '{{ postgresql_password_encryption }}'"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: Restart postgresql
+
+- name: Install PostgreSQL server TLS certificate and key
+  when: postgresql_ssl | bool
+  ansible.builtin.copy:
+    src: "{{ tls_certs_dest }}/{{ inventory_hostname }}/{{ item.src }}"
+    dest: "{{ postgresql_data_dir }}/{{ item.dest }}"
+    remote_src: true
+    owner: postgres
+    group: postgres
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: server.crt, dest: kea-hosts-server.crt, mode: "0644" }
+    - { src: server.key, dest: kea-hosts-server.key, mode: "0600" }
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: Restart postgresql
+
+- name: Configure PostgreSQL TLS
+  ansible.builtin.lineinfile:
+    path: "{{ postgresql_data_dir }}/postgresql.conf"
+    regexp: "^#?{{ item.key }}\\s*="
+    line: "{{ item.key }} = {{ item.value }}"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  loop: >-
+    {{
+      [
+        {'key': 'ssl', 'value': 'on'},
+        {'key': 'ssl_cert_file', 'value': "'kea-hosts-server.crt'"},
+        {'key': 'ssl_key_file', 'value': "'kea-hosts-server.key'"},
+        {'key': 'ssl_min_protocol_version', 'value': "'" ~ postgresql_ssl_min_protocol ~ "'"},
+      ]
+      if (postgresql_ssl | bool) else
+      [ {'key': 'ssl', 'value': 'off'} ]
+    }}
+  loop_control:
+    label: "{{ item.key }}"
+  notify: Restart postgresql
+
+- name: Restrict pg_hba to local connections (plus Kea hosts DB clients)
+  ansible.builtin.copy:
+    dest: "{{ postgresql_data_dir }}/pg_hba.conf"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+    content: |
+      # Managed by Ansible — local-only Stork database access
+      # Stork server runs as OS user stork-server but connects as DB user stork.
+      # Prefer SCRAM on the Unix socket so peer (name match) is not required.
+      local   {{ stork_db_name }}  {{ stork_db_user }}                 scram-sha-256
+      local   all             postgres                                peer
+      local   all             all                                     peer
+      host    all             all             127.0.0.1/32            scram-sha-256
+      host    all             all             ::1/128                 scram-sha-256
+      {% if kea_hosts_db_enabled | default(false) | bool %}
+      # Kea host reservations DB: Kea nodes only{{ ', TLS required' if postgresql_ssl | bool else '' }}
+      {% for h in groups['kea'] | default([]) %}
+      {{ 'hostssl' if postgresql_ssl | bool else 'host   ' }} {{ kea_hosts_db_name }}  {{ kea_hosts_db_user }}  {{ hostvars[h].mgmt_ip }}/32  scram-sha-256
+      {% endfor %}
+      {% endif %}
+  notify: Restart postgresql
+
+- name: Flush handlers before enabling service
+  ansible.builtin.meta: flush_handlers
+
+- name: Ensure PostgreSQL is enabled and started
+  ansible.builtin.service:
+    name: "{{ postgresql_service }}"
+    state: started
+    enabled: true
+
+- name: Create Kea hosts database and role
+  when: kea_hosts_db_enabled | default(false) | bool
+  ansible.builtin.include_tasks: kea_hosts.yml

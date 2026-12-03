@@ -1,0 +1,4 @@
+---
+kea_client_packages:
+  - isc-kea-common
+  - isc-kea-perfdhcp

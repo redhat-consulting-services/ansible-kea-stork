@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: kea_ha
+  author: kea-lab
+  description: Validate Kea HA hot-standby variables
+  license: MPL-2.0
+  min_ansible_version: "2.14"
+  platforms:
+    - name: EL
+      versions:
+        - "9"
+dependencies: []

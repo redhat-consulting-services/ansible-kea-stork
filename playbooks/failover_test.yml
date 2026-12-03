@@ -1,0 +1,183 @@
+---
+# Unplanned-failover test for the Kea HA pair (hot-standby). DISRUPTIVE: stops
+# the primary for ~2 minutes. Run in a maintenance window:
+#
+#   ansible-playbook -i inventories/<env> playbooks/failover_test.yml \
+#     -e failover_confirm=yes --ask-vault-pass
+#
+# Why not just "stop kea1 + perfdhcp": the standby only declares the primary
+# down (partner-down) after max-response-delay (60 s) AND after
+# max-unacked-clients (5) DIFFERENT clients have been retrying longer than
+# max-ack-delay (5 s, DHCP "secs" field). That protects against split-brain when
+# only the peer link fails. perfdhcp sends one MAC with secs=0, so the standby
+# correctly keeps waiting. This play emulates retrying clients instead.
+- name: Failover test - preflight
+  hosts: kea
+  gather_facts: false
+  vars:
+    failover_api: &failover_api
+      url: "{{ tls_url_scheme | default('http') }}://127.0.0.1:{{ kea_control_http_port }}/"
+      method: POST
+      user: "{{ vault_kea_api_user }}"
+      password: "{{ vault_kea_api_password }}"
+      force_basic_auth: true
+      body_format: json
+      body: {command: ha-heartbeat, service: ["dhcp4"]}
+      validate_certs: "{{ tls_enabled | default(false) | bool }}"
+      ca_path: "{{ (tls_certs_dest ~ '/ca.crt') if (tls_enabled | default(false) | bool) else omit }}"
+  tasks:
+    - name: Require failover_confirm=yes
+      ansible.builtin.assert:
+        that: failover_confirm | default('') | string | lower == 'yes'
+        fail_msg: "Disruptive (stops the HA primary). Re-run with -e failover_confirm=yes."
+      run_once: true
+
+    - name: Require an HA pair
+      ansible.builtin.assert:
+        that: groups['kea'] | length >= 2
+        fail_msg: Failover test needs two Kea hosts (HA).
+      run_once: true
+
+    - name: Both peers are in hot-standby before the test
+      ansible.builtin.uri: *failover_api
+      register: failover_pre
+      until: ((failover_pre.json if failover_pre.json is mapping else failover_pre.json[0]).arguments.state | default('')) == 'hot-standby'
+      retries: 24
+      delay: 5
+      no_log: true
+
+- name: Failover test - stop the primary
+  hosts: kea
+  gather_facts: false
+  tasks:
+    - name: Stop kea-dhcp4 on the primary
+      when: kea_ha_role | default('') == 'primary'
+      ansible.builtin.systemd:
+        name: kea-dhcp4
+        state: stopped
+
+- name: Failover test - clients keep retrying
+  hosts: dhcp_clients[0]
+  gather_facts: false
+  tasks:
+    - name: Wait out max-response-delay (60 s) plus margin
+      ansible.builtin.pause:
+        seconds: 65
+
+    # Plain stdlib Python: broadcast DHCPDISCOVER from 6 distinct MACs with
+    # secs=10 (> max-ack-delay), twice, like real clients that are retrying.
+    - name: Emulate retrying DHCP clients on the DHCP segment
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import os, socket, struct, sys, time
+            iface = sys.argv[1]
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.setsockopt(socket.SOL_SOCKET, 25, iface.encode() + b"\0")  # SO_BINDTODEVICE
+            s.bind(("", 68))
+            for rnd in range(2):
+                for i in range(6):
+                    mac = bytes([0x02, 0x00, 0x5e, 0x00, 0x53, 0x10 + i])
+                    hdr = struct.pack("!BBBBIHH4s4s4s4s16s64s128s", 1, 1, 6, 0,
+                                      int.from_bytes(os.urandom(4), "big"), 10, 0x8000,
+                                      b"\0" * 4, b"\0" * 4, b"\0" * 4, b"\0" * 4,
+                                      mac + b"\0" * 10, b"\0" * 64, b"\0" * 128)
+                    opts = b"\x63\x82\x53\x63" + b"\x35\x01\x01" + b"\x3d\x07\x01" + mac + b"\xff"
+                    pkt = (hdr + opts).ljust(300, b"\0")
+                    s.sendto(pkt, ("255.255.255.255", 67))
+                time.sleep(2)
+            print("sent 12 DHCPDISCOVER (6 MACs, secs=10)")
+          - "{{ dhcp_interface }}"
+      changed_when: false
+
+- name: Failover test - standby takes over
+  hosts: kea
+  gather_facts: false
+  tasks:
+    - name: Standby reaches partner-down
+      when: kea_ha_role | default('') != 'primary'
+      ansible.builtin.uri:
+        url: "{{ tls_url_scheme | default('http') }}://127.0.0.1:{{ kea_control_http_port }}/"
+        method: POST
+        user: "{{ vault_kea_api_user }}"
+        password: "{{ vault_kea_api_password }}"
+        force_basic_auth: true
+        body_format: json
+        body: {command: ha-heartbeat, service: ["dhcp4"]}
+        validate_certs: "{{ tls_enabled | default(false) | bool }}"
+        ca_path: "{{ (tls_certs_dest ~ '/ca.crt') if (tls_enabled | default(false) | bool) else omit }}"
+      register: failover_standby
+      until: ((failover_standby.json if failover_standby.json is mapping else failover_standby.json[0]).arguments.state | default('')) == 'partner-down'
+      retries: 12
+      delay: 5
+      failed_when: false
+      no_log: true
+
+    - name: Record standby state
+      when: kea_ha_role | default('') != 'primary'
+      ansible.builtin.set_fact:
+        failover_standby_state: >-
+          {{ (failover_standby.json if failover_standby.json is mapping else failover_standby.json[0]).arguments.state | default('unknown') }}
+
+- name: Failover test - client gets leases from the standby
+  hosts: dhcp_clients[0]
+  gather_facts: false
+  tasks:
+    - name: Run perfdhcp against the standby (same call as smoke.yml)
+      ansible.builtin.command:
+        cmd: perfdhcp -4 -r 1 -n 5 -d 2 -W 2000000 -l {{ dhcp_interface }}
+      register: failover_perfdhcp
+      changed_when: false
+      failed_when: false
+
+    - name: Record ACKs served by the standby
+      ansible.builtin.set_fact:
+        failover_acks: "{{ (failover_perfdhcp.stdout | regex_findall('received packets:\\s*(\\d+)') | last | default('0')) | int }}"
+
+- name: Failover test - restore the primary
+  hosts: kea
+  gather_facts: false
+  tasks:
+    - name: Start kea-dhcp4 on the primary
+      when: kea_ha_role | default('') == 'primary'
+      ansible.builtin.systemd:
+        name: kea-dhcp4
+        state: started
+
+    - name: Both peers back in hot-standby
+      ansible.builtin.uri:
+        url: "{{ tls_url_scheme | default('http') }}://127.0.0.1:{{ kea_control_http_port }}/"
+        method: POST
+        user: "{{ vault_kea_api_user }}"
+        password: "{{ vault_kea_api_password }}"
+        force_basic_auth: true
+        body_format: json
+        body: {command: ha-heartbeat, service: ["dhcp4"]}
+        validate_certs: "{{ tls_enabled | default(false) | bool }}"
+        ca_path: "{{ (tls_certs_dest ~ '/ca.crt') if (tls_enabled | default(false) | bool) else omit }}"
+      register: failover_post
+      until: ((failover_post.json if failover_post.json is mapping else failover_post.json[0]).arguments.state | default('')) == 'hot-standby'
+      retries: 36
+      delay: 5
+      no_log: true
+
+    - name: Failover verdict
+      vars:
+        standby: "{{ groups['kea'] | map('extract', hostvars) | selectattr('failover_standby_state', 'defined') | first }}"
+        acks: "{{ hostvars[groups['dhcp_clients'][0]].failover_acks | default(0) | int }}"
+      ansible.builtin.assert:
+        that:
+          - standby.failover_standby_state == 'partner-down'
+          - acks | int >= 3
+        fail_msg: >-
+          Failover FAILED: standby state {{ standby.failover_standby_state }},
+          {{ acks }} REQUEST-ACK exchanges served while the primary was down.
+        success_msg: >-
+          Failover OK: {{ standby.inventory_hostname }} went partner-down and served
+          {{ acks }} REQUEST-ACK exchanges; pair is back in hot-standby.
+      run_once: true

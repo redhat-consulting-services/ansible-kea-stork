@@ -1,0 +1,366 @@
+---
+- name: Install Kea DHCPv4 and hooks packages
+  ansible.builtin.package:
+    name: "{{ kea_dhcp4_packages }}"
+    state: present
+  notify: Update AIDE database
+
+# tls_certs may have staged keys as root before this package created the kea group.
+- name: Fix TLS key ownership for kea
+  when: tls_enabled | default(false) | bool
+  ansible.builtin.file:
+    path: "{{ tls_certs_dest }}/{{ inventory_hostname }}/{{ item.name }}"
+    owner: root
+    group: kea
+    mode: "{{ item.mode }}"
+  loop:
+    - { name: server.crt, mode: "0644" }
+    - { name: server.key, mode: "0640" }
+
+- name: Ensure Kea state directories exist with correct ownership
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: kea
+    group: kea
+    mode: "0750"
+  loop:
+    - /var/lib/kea
+    - /var/log/kea
+    - /etc/kea
+    - /var/run/kea
+
+- name: Prepare host reservations in PostgreSQL
+  when: kea_hosts_db_enabled | default(false) | bool
+  ansible.builtin.include_tasks: hosts_db.yml
+
+- name: Remove libpq drop-in when the hosts DB is disabled
+  when: not (kea_hosts_db_enabled | default(false) | bool)
+  ansible.builtin.file:
+    path: /etc/systemd/system/{{ kea_dhcp4_service }}.service.d/pgsql-tls.conf
+    state: absent
+  register: kea_dhcp4_pg_dropin_removed
+  notify: Restart kea-dhcp4
+
+- name: Reload systemd after libpq drop-in removal
+  when: kea_dhcp4_pg_dropin_removed is changed
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Assert kea_dhcp4_data_owner is valid
+  ansible.builtin.assert:
+    that:
+      - kea_dhcp4_data_owner in ['stork', 'ansible']
+    fail_msg: "kea_dhcp4_data_owner must be 'stork' or 'ansible' (got {{ kea_dhcp4_data_owner }})"
+
+- name: Assert RADIUS hook has parameters when enabled
+  when: kea_dhcp4_radius_enabled | bool
+  ansible.builtin.assert:
+    that:
+      - kea_dhcp4_radius_parameters is mapping
+      - kea_dhcp4_radius_parameters | length > 0
+    fail_msg: >-
+      kea_dhcp4_radius_enabled is true but kea_dhcp4_radius_parameters is empty.
+      libdhcp_radius needs at least a dictionary and access/accounting servers.
+
+# Stork-owned data: carry every non-managed key from the live file (which holds
+# Stork edits saved via config-write) into the render, so site.yml never reverts
+# clickops. First deploy / reseed falls back to kea_subnet4 / kea_dhcp4_migrated.
+#
+# "Live" = exists AND differs from the RPM-shipped sample. A fresh install has
+# ISC's commented sample config (example subnets) — that must not be adopted.
+# Do NOT key this on our hash file: a site deployed before this logic has no
+# hash file but real Stork-added subnets in the live config.
+- name: Classify existing Kea DHCPv4 configuration
+  ansible.builtin.shell: |
+    set -u
+    f="{{ kea_dhcp4_config }}"
+    [ -e "$f" ] || { echo absent; exit 0; }
+    pkg=$(rpm -qf --qf '%{NAME}' "$f" 2>/dev/null) || { echo modified; exit 0; }
+    # rpm -V digest flag (3rd column "5") = content differs from the package.
+    if rpm -V "$pkg" 2>/dev/null | grep -E "^..5.* ${f}\$" >/dev/null; then
+      echo modified
+    else
+      echo pristine
+    fi
+  args:
+    executable: /bin/bash
+  register: kea_dhcp4_live_state_cmd
+  changed_when: false
+
+- name: Set live configuration state
+  ansible.builtin.set_fact:
+    kea_dhcp4_live_state: "{{ kea_dhcp4_live_state_cmd.stdout | trim }}"
+
+- name: Read live Kea DHCPv4 configuration (Stork-owned data)
+  when:
+    - kea_dhcp4_data_owner == 'stork'
+    - kea_dhcp4_live_state == 'modified'
+    - not (kea_dhcp4_reseed | bool)
+  block:
+    # Kea's parser accepts #, // and /* */ comments; tolerate them here too
+    # (same string-aware stripper as scripts/keama_to_vars.py).
+    - name: Parse live configuration and extract Stork-owned keys
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import json, os, sys
+            def strip_comments(text):
+                out, i, n, in_str = [], 0, len(text), False
+                while i < n:
+                    c = text[i]
+                    if in_str:
+                        out.append(c)
+                        if c == "\\" and i + 1 < n:
+                            out.append(text[i + 1]); i += 1
+                        elif c == '"':
+                            in_str = False
+                    elif c == '"':
+                        in_str = True; out.append(c)
+                    elif c == "#" or text.startswith("//", i):
+                        while i < n and text[i] != "\n":
+                            i += 1
+                        continue
+                    elif text.startswith("/*", i):
+                        end = text.find("*/", i + 2)
+                        i = n if end < 0 else end + 2
+                        continue
+                    else:
+                        out.append(c)
+                    i += 1
+                return "".join(out)
+            try:
+                d = json.loads(strip_comments(open(sys.argv[1]).read()))["Dhcp4"]
+            except (ValueError, KeyError) as e:
+                sys.exit(f"cannot parse {sys.argv[1]} as Kea JSON: {e}")
+            managed = set(json.loads(os.environ["MANAGED_KEYS"]))
+            print(json.dumps({k: v for k, v in d.items() if k not in managed}))
+          - "{{ kea_dhcp4_config }}"
+      environment:
+        MANAGED_KEYS: "{{ kea_dhcp4_managed_keys | to_json }}"
+      register: kea_dhcp4_live_parse
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Fail when the live configuration cannot be parsed
+      when: kea_dhcp4_live_parse.rc != 0
+      ansible.builtin.fail:
+        msg: >-
+          {{ kea_dhcp4_live_parse.stderr | default('parse failed') }}.
+          Fix the file, or deploy from inventory with -e kea_dhcp4_reseed=true
+          (replaces live subnets/reservations).
+
+    - name: Set Stork-owned keys from live configuration
+      ansible.builtin.set_fact:
+        kea_dhcp4_live_data: "{{ kea_dhcp4_live_parse.stdout | from_json }}"
+      no_log: true
+
+- name: Render Kea DHCPv4 configuration for validation
+  ansible.builtin.template:
+    src: kea-dhcp4.conf.j2
+    dest: /tmp/kea-dhcp4.conf.validate
+    owner: root
+    group: root
+    mode: "0600"
+  changed_when: false
+  no_log: true
+
+# A migrated config (kea_dhcp4_extra_hooks) may carry a hook the role already
+# loads; Kea would load it twice. Fail with a clear message instead.
+- name: Check for duplicate hook libraries
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - |
+        import collections, json, os, sys
+        hooks = json.load(open(sys.argv[1]))["Dhcp4"].get("hooks-libraries", [])
+        names = [os.path.basename(h.get("library", "")) for h in hooks]
+        dup = sorted(n for n, c in collections.Counter(names).items() if c > 1)
+        if dup:
+            sys.exit("duplicate hooks-libraries: " + ", ".join(dup)
+                     + " (drop them from kea_dhcp4_extra_hooks or disable the role's copy)")
+      - /tmp/kea-dhcp4.conf.validate
+  changed_when: false
+
+- name: Validate Kea DHCPv4 configuration
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/kea-dhcp4
+      - -t
+      - /tmp/kea-dhcp4.conf.validate
+  register: kea_dhcp4_validate
+  changed_when: false
+  failed_when: false
+
+- name: Fail when Kea configuration is invalid
+  when: kea_dhcp4_validate.rc != 0
+  ansible.builtin.fail:
+    msg: >-
+      kea-dhcp4 -t failed (rc={{ kea_dhcp4_validate.rc }}):
+      {{ kea_dhcp4_validate.stderr | default('') }}
+      {{ kea_dhcp4_validate.stdout | default('') }}
+
+# Kea's config-write output is formatted differently from our template, so a
+# byte compare would rewrite + restart Kea on every run after any Stork edit.
+# In stork mode, compare only the Ansible-managed section.
+- name: Hash managed section of rendered configuration
+  when: kea_dhcp4_data_owner == 'stork'
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - |
+        import hashlib, json, os, sys
+        d = json.load(open(sys.argv[1]))["Dhcp4"]
+        keys = json.loads(os.environ["MANAGED_KEYS"])
+        m = {k: d[k] for k in keys if k in d}
+        print(hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest())
+      - /tmp/kea-dhcp4.conf.validate
+  environment:
+    MANAGED_KEYS: "{{ kea_dhcp4_managed_keys | to_json }}"
+  register: kea_dhcp4_managed_hash
+  changed_when: false
+
+- name: Read hash of last deployed managed section
+  when: kea_dhcp4_data_owner == 'stork'
+  ansible.builtin.slurp:
+    src: "{{ kea_dhcp4_managed_hash_file }}"
+  register: kea_dhcp4_prev_hash
+  failed_when: false
+
+- name: Decide whether to deploy Kea DHCPv4 configuration
+  ansible.builtin.set_fact:
+    kea_dhcp4_deploy: >-
+      {{
+        kea_dhcp4_data_owner == 'ansible'
+        or kea_dhcp4_live_state != 'modified'
+        or (kea_dhcp4_reseed | bool)
+        or (kea_dhcp4_prev_hash.content | default('') | b64decode | trim)
+           != kea_dhcp4_managed_hash.stdout | default('')
+      }}
+
+- name: Deploy validated Kea DHCPv4 configuration
+  when: kea_dhcp4_deploy | bool
+  ansible.builtin.copy:
+    src: /tmp/kea-dhcp4.conf.validate
+    dest: "{{ kea_dhcp4_config }}"
+    remote_src: true
+    # kea must own the file so Stork edits persist (config-write).
+    owner: "{{ 'kea' if kea_dhcp4_data_owner == 'stork' else 'root' }}"
+    group: kea
+    mode: "0640"
+  notify: Restart kea-dhcp4
+
+- name: Ensure Kea DHCPv4 configuration ownership
+  ansible.builtin.file:
+    path: "{{ kea_dhcp4_config }}"
+    owner: "{{ 'kea' if kea_dhcp4_data_owner == 'stork' else 'root' }}"
+    group: kea
+    mode: "0640"
+
+- name: Record hash of deployed managed section
+  when:
+    - kea_dhcp4_data_owner == 'stork'
+    - kea_dhcp4_deploy | bool
+  ansible.builtin.copy:
+    content: "{{ kea_dhcp4_managed_hash.stdout }}\n"
+    dest: "{{ kea_dhcp4_managed_hash_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Remove temporary Kea validation config
+  ansible.builtin.file:
+    path: /tmp/kea-dhcp4.conf.validate
+    state: absent
+  changed_when: false
+  no_log: true
+
+# Kea writes one legal log file per day and never deletes old ones.
+- name: Manage legal log pruning timer
+  vars:
+    kea_dhcp4_legal_prune_on: >-
+      {{
+        (kea_dhcp4_legal_log_enabled | bool)
+        and (kea_dhcp4_legal_log_retention_days | int) > 0
+      }}
+  block:
+    - name: Install legal log prune service
+      when: kea_dhcp4_legal_prune_on | bool
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/kea-legal-log-prune.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (kea_dhcp4 role)
+          [Unit]
+          Description=Prune Kea forensic (legal) logs older than {{ kea_dhcp4_legal_log_retention_days }} days
+
+          [Service]
+          Type=oneshot
+          User=kea
+          Group=kea
+          ExecStart=/usr/bin/find {{ kea_dhcp4_legal_log_parameters.path }} -maxdepth 1 -type f \
+            -name '{{ kea_dhcp4_legal_log_parameters['base-name'] }}.*' \
+            -mtime +{{ kea_dhcp4_legal_log_retention_days | int }} -delete
+      register: kea_dhcp4_legal_prune_service
+
+    - name: Install legal log prune timer
+      when: kea_dhcp4_legal_prune_on | bool
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/kea-legal-log-prune.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (kea_dhcp4 role)
+          [Unit]
+          Description=Daily prune of Kea forensic (legal) logs
+
+          [Timer]
+          OnCalendar=daily
+          RandomizedDelaySec=1h
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      register: kea_dhcp4_legal_prune_timer
+
+    - name: Enable legal log prune timer
+      when: kea_dhcp4_legal_prune_on | bool
+      ansible.builtin.systemd:
+        name: kea-legal-log-prune.timer
+        state: started
+        enabled: true
+        daemon_reload: "{{ kea_dhcp4_legal_prune_service is changed or kea_dhcp4_legal_prune_timer is changed }}"
+
+    - name: Disable legal log prune timer when not wanted
+      when: not (kea_dhcp4_legal_prune_on | bool)
+      ansible.builtin.systemd:
+        name: kea-legal-log-prune.timer
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove legal log prune units when not wanted
+      when: not (kea_dhcp4_legal_prune_on | bool)
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}"
+        state: absent
+      loop:
+        - kea-legal-log-prune.service
+        - kea-legal-log-prune.timer
+
+- name: Ensure kea-dhcp4 is enabled and started
+  ansible.builtin.service:
+    name: "{{ kea_dhcp4_service }}"
+    state: started
+    enabled: true

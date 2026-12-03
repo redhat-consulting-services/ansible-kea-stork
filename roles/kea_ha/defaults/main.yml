@@ -1,0 +1,5 @@
+---
+# When false, skip HA validation and omit libdhcp_ha (single Kea node).
+# Default: on when inventory has 2+ hosts in group kea.
+kea_ha_enabled: "{{ (groups['kea'] | default([]) | length) >= 2 }}"
+kea_ha_mode: hot-standby

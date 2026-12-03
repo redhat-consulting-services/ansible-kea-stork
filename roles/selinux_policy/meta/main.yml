@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: selinux_policy
+  author: kea-lab
+  description: Load reviewed custom SELinux modules; keep enforcing
+  license: MPL-2.0
+  min_ansible_version: "2.14"
+  platforms:
+    - name: EL
+      versions:
+        - "9"
+dependencies: []

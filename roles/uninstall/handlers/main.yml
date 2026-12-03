@@ -1,0 +1,10 @@
+---
+- name: Reload firewalld
+  ansible.builtin.command:
+    cmd: firewall-cmd --reload
+  changed_when: true
+  failed_when: false
+
+- name: Daemon reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true

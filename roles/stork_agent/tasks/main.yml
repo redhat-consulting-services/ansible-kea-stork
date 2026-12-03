@@ -1,0 +1,569 @@
+---
+- name: Install Stork agent package
+  ansible.builtin.package:
+    name: "{{ stork_agent_package }}"
+    state: present
+  notify: Update AIDE database
+
+# Agent reads /etc/kea (0750 kea:kea) for control-socket auth credentials.
+- name: Allow stork-agent to read Kea configuration
+  ansible.builtin.user:
+    name: stork-agent
+    groups: kea
+    append: true
+
+- name: Allow stork-agent to read staged client TLS key
+  when: tls_enabled | default(false) | bool
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    owner: root
+    group: stork-agent
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ tls_certs_dest }}/clients/stork-agent.crt", mode: "0644" }
+    - { path: "{{ tls_certs_dest }}/clients/stork-agent.key", mode: "0640" }
+
+# Uninstall removes /etc/stork; RPM %config(noreplace) will not recreate it.
+- name: Ensure /etc/stork exists for agent.env
+  ansible.builtin.file:
+    path: /etc/stork
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy Stork agent environment file
+  ansible.builtin.template:
+    src: agent.env.j2
+    dest: "{{ stork_agent_env_path }}"
+    owner: stork-agent
+    group: stork-agent
+    mode: "0640"
+  notify: Restart stork-agent
+
+# SSL_CERT_FILE only on the register task — never on the long-running service
+# (would break Stork↔agent gRPC mTLS) and never in agent.env (unknown key).
+- name: Ensure stork-agent systemd drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/isc-stork-agent.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Remove SSL_CERT_FILE drop-in from stork-agent (breaks gRPC mTLS)
+  ansible.builtin.file:
+    path: /etc/systemd/system/isc-stork-agent.service.d/ssl-cert-file.conf
+    state: absent
+  register: stork_agent_ssl_dropin_removed
+
+- name: Reload systemd after drop-in removal
+  when: stork_agent_ssl_dropin_removed is changed
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Check whether agent is already registered
+  ansible.builtin.stat:
+    path: "{{ stork_agent_token_path }}"
+  register: stork_agent_token_file
+
+# Alternate registration marker (server-signed cert from register)
+- name: Check agent cert directory for prior registration
+  ansible.builtin.find:
+    paths: /var/lib/stork-agent
+    patterns: "server-cert.pem"
+    recurse: false
+  register: stork_agent_certs
+
+- name: Check agent root CA from prior registration
+  ansible.builtin.stat:
+    path: /var/lib/stork-agent/root-cert.pem
+  register: stork_agent_root_cert
+
+# Stork↔agent gRPC mTLS uses Stork's own CA in the DB (ECDSA P-256), NOT our
+# tls_certs PEMs. After stork DB wipe / reinstall, leftover agent root-cert.pem
+# and server-cert.sha256 make "Add machine" succeed while ping/get-state fails
+# with tls: bad certificate. Compare fingerprints and force re-register.
+- name: Export live Stork CA cert from stork host for fingerprint check
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/stork-tool
+      - cert-export
+      - --db-host
+      - "{{ hostvars[groups['stork_servers'][0]]['stork_db_host'] | default('/var/run/postgresql') }}"
+      - --db-port
+      - "{{ hostvars[groups['stork_servers'][0]]['stork_db_port'] | default(5432) | string }}"
+      - --db-name
+      - "{{ hostvars[groups['stork_servers'][0]]['stork_db_name'] | default('stork') }}"
+      - --db-user
+      - "{{ hostvars[groups['stork_servers'][0]]['stork_db_user'] | default('stork') }}"
+      - -f
+      - cacert
+      - -o
+      - /tmp/stork-cacert-agent-check.pem
+  environment:
+    STORK_DATABASE_PASSWORD: "{{ vault_stork_db_password }}"
+  delegate_to: "{{ groups['stork_servers'][0] }}"
+  run_once: true
+  register: stork_agent_ca_export
+  changed_when: false
+  no_log: true
+
+- name: Fail if live Stork CA export failed
+  when: stork_agent_ca_export.rc | default(0) != 0
+  ansible.builtin.fail:
+    msg: >-
+      stork-tool cert-export -f cacert failed on
+      {{ groups['stork_servers'][0] }} (rc={{ stork_agent_ca_export.rc }}).
+      Ensure stork-server finished first boot and the DB password is correct.
+
+- name: Fingerprint live Stork CA on stork host
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - x509
+      - -in
+      - /tmp/stork-cacert-agent-check.pem
+      - -noout
+      - -fingerprint
+      - -sha256
+  delegate_to: "{{ groups['stork_servers'][0] }}"
+  run_once: true
+  register: stork_live_ca_fp_cmd
+  changed_when: false
+
+- name: Remove temporary Stork CA export on stork host
+  ansible.builtin.file:
+    path: /tmp/stork-cacert-agent-check.pem
+    state: absent
+  delegate_to: "{{ groups['stork_servers'][0] }}"
+  run_once: true
+  changed_when: false
+
+- name: Set live Stork CA fingerprint fact
+  ansible.builtin.set_fact:
+    stork_live_ca_fingerprint: >-
+      {{
+        stork_live_ca_fp_cmd.stdout
+        | regex_replace('(?i)^sha256\\s+Fingerprint=', '')
+        | trim
+        | upper
+      }}
+
+- name: Fingerprint local agent root CA when present
+  when: stork_agent_root_cert.stat.exists | default(false)
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - x509
+      - -in
+      - /var/lib/stork-agent/root-cert.pem
+      - -noout
+      - -fingerprint
+      - -sha256
+  register: stork_agent_root_fp_cmd
+  changed_when: false
+
+- name: Detect stale agent registration against live Stork CA
+  ansible.builtin.set_fact:
+    stork_agent_stale_registration: >-
+      {{
+        (stork_agent_root_cert.stat.exists | default(false))
+        and (
+          (
+            stork_agent_root_fp_cmd.stdout
+            | default('')
+            | regex_replace('(?i)^sha256\\s+Fingerprint=', '')
+            | trim
+            | upper
+          )
+          != (stork_live_ca_fingerprint | default(''))
+        )
+      }}
+
+- name: Wipe stale Stork agent registration artifacts
+  when: stork_agent_stale_registration | bool
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ stork_agent_token_path }}"
+    - /var/lib/stork-agent/root-cert.pem
+    - /var/lib/stork-agent/server-cert.pem
+    - /var/lib/stork-agent/server-key.pem
+    - /var/lib/stork-agent/server-cert.sha256
+    - /var/lib/stork-agent/certs
+    - /var/lib/stork-agent/tokens
+
+# A stale wipe removes token + server-cert.pem, so stale implies register.
+# (No skipped "re-check" tasks here: a skipped task still overwrites its
+# register: var, which made every run re-register healthy agents.)
+- name: Decide whether stork-agent register is required
+  ansible.builtin.set_fact:
+    stork_agent_needs_register: >-
+      {{
+        (stork_agent_stale_registration | bool)
+        or (
+          (not (stork_agent_token_file.stat.exists | default(false)))
+          and ((stork_agent_certs.matched | default(0)) == 0)
+        )
+      }}
+
+# Always export the live token from the Stork DB. vault_stork_server_token goes
+# stale after uninstall/DB wipe ("provided server token is wrong") — ignore it.
+- name: Export live Stork server token from stork host
+  when: stork_agent_needs_register | bool
+  block:
+    - name: Export server token via stork-tool on stork host
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/stork-tool
+          - cert-export
+          - --db-host
+          - "{{ hostvars[groups['stork_servers'][0]]['stork_db_host'] | default('/var/run/postgresql') }}"
+          - --db-port
+          - "{{ hostvars[groups['stork_servers'][0]]['stork_db_port'] | default(5432) | string }}"
+          - --db-name
+          - "{{ hostvars[groups['stork_servers'][0]]['stork_db_name'] | default('stork') }}"
+          - --db-user
+          - "{{ hostvars[groups['stork_servers'][0]]['stork_db_user'] | default('stork') }}"
+          - -f
+          - srvtkn
+          - -o
+          - /tmp/stork-srvtkn-agent.token
+      environment:
+        STORK_DATABASE_PASSWORD: "{{ vault_stork_db_password }}"
+      delegate_to: "{{ groups['stork_servers'][0] }}"
+      run_once: true
+      register: stork_agent_token_export
+      changed_when: false
+      no_log: true
+
+    - name: Fail if live server token export failed
+      when: stork_agent_token_export.rc | default(0) != 0
+      ansible.builtin.fail:
+        msg: >-
+          stork-tool cert-export -f srvtkn failed on
+          {{ groups['stork_servers'][0] }} (rc={{ stork_agent_token_export.rc }}).
+          Ensure stork-server finished first boot and the DB password is correct.
+
+    - name: Read live server token file
+      ansible.builtin.slurp:
+        src: /tmp/stork-srvtkn-agent.token
+      delegate_to: "{{ groups['stork_servers'][0] }}"
+      run_once: true
+      register: stork_agent_token_slurp
+      no_log: true
+
+    - name: Remove temporary server token file on stork host
+      ansible.builtin.file:
+        path: /tmp/stork-srvtkn-agent.token
+        state: absent
+      delegate_to: "{{ groups['stork_servers'][0] }}"
+      run_once: true
+      changed_when: false
+      no_log: true
+
+    - name: Set stork_agent_server_token from live DB export
+      ansible.builtin.set_fact:
+        stork_agent_server_token: "{{ stork_agent_token_slurp.content | b64decode | trim }}"
+      no_log: true
+
+    - name: Fail when live server token is empty
+      ansible.builtin.assert:
+        that:
+          - stork_agent_server_token | length > 0
+        fail_msg: >-
+          Live Stork server token is empty. Wait for stork-server to finish
+          first boot, then re-run. Do not set vault_stork_server_token after
+          uninstall — leave it empty so the DB token is used.
+
+- name: Ensure stork-agent ansible remote tmp is exec-capable
+  ansible.builtin.file:
+    path: "{{ stork_agent_remote_tmp }}"
+    state: directory
+    owner: stork-agent
+    group: stork-agent
+    mode: "0700"
+
+# Preflight: agent register uses SSL_CERT_FILE for the lab CA (not OS trust).
+- name: Verify Stork server HTTPS with deployed CA
+  when:
+    - tls_enabled | default(false) | bool
+    - stork_agent_needs_register | bool
+  ansible.builtin.command:
+    argv:
+      - curl
+      - -fsS
+      - --max-time
+      - "10"
+      - --cacert
+      - "{{ tls_certs_dest }}/ca.crt"
+      - "{{ stork_server_url }}/api/version"
+  register: stork_agent_tls_preflight
+  changed_when: false
+  failed_when: false
+
+- name: Fail when Stork URL is not verifiable with deployed CA
+  when:
+    - tls_enabled | default(false) | bool
+    - stork_agent_needs_register | bool
+    - stork_agent_tls_preflight.rc | default(0) != 0
+  ansible.builtin.fail:
+    msg: >-
+      Cannot verify {{ stork_server_url }} with {{ tls_certs_dest }}/ca.crt
+      (curl rc={{ stork_agent_tls_preflight.rc }}).
+      {{ stork_agent_tls_preflight.stderr | default(stork_agent_tls_preflight.stdout) | default('') }}
+      Fix: ensure stork leaf SANs cover the URL host/IP, CA matches the leaf,
+      and re-issue PEMs if SANs changed (rm files/tls-ca/stork && re-run).
+
+# stork_agent_host (--agent-host) is what Stork dials back for the post-register
+# ping. It must be THIS host's reachable IP (inventory mgmt_ip), never stork's.
+- name: Assert stork_agent_host is a local address before registration
+  when: >-
+    stork_agent_needs_register | bool
+  ansible.builtin.shell: |
+    set -euo pipefail
+    expect="{{ stork_agent_host }}"
+    if ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$expect"; then
+      exit 0
+    fi
+    echo "stork_agent_host/mgmt_ip '$expect' is not configured on this host." >&2
+    echo "ip -4 addr:" >&2
+    ip -4 -br a >&2 || true
+    echo "Fix inventories/.../hosts.yml: kea mgmt_ip must be this host's own IP, not stork's." >&2
+    exit 1
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+# Running agent on :8080 during register → Stork auto-ping hits a process without
+# the new gRPC certs → "bad certificate". Stop first; start only after register.
+# Side effect: server-token register's own ping may fail with "cannot ping machine"
+# (nothing listening yet). Certs/token are written before that ping — treat as OK
+# only for connection-refused style failures, never for "bad certificate".
+- name: Stop stork-agent before registration
+  when: >-
+    stork_agent_needs_register | bool
+  ansible.builtin.systemd:
+    name: "{{ stork_agent_service }}"
+    state: stopped
+  failed_when: false
+
+- name: Wait until agent port is free before registration
+  when: >-
+    stork_agent_needs_register | bool
+  ansible.builtin.wait_for:
+    port: "{{ stork_agent_port | int }}"
+    host: "{{ stork_agent_host }}"
+    state: stopped
+    timeout: 30
+  failed_when: false
+
+- name: Register Stork agent with server token (unattended)
+  when: >-
+    stork_agent_needs_register | bool
+  ansible.builtin.shell: |
+    set -euo pipefail
+    out="{{ stork_agent_remote_tmp }}/register.out"
+    : > "$out"
+    # Never set SSL_CERT_FILE here: Go applies it to the whole process, including
+    # the temporary gRPC listener used for the post-register ping, which then
+    # rejects Stork mTLS with tls bad certificate. UI HTTPS was preflighted.
+    unset SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE || true
+    set +e
+    /usr/bin/stork-agent register \
+      --server-url "{{ stork_server_url }}" \
+      --server-token "$STORK_AGENT_SERVER_TOKEN" \
+      --agent-host "{{ stork_agent_host }}" \
+      --agent-port "{{ stork_agent_port | string }}" \
+      --non-interactive \
+      >"$out" 2>&1
+    rc=$?
+    set -e
+    echo "$rc" > "{{ stork_agent_remote_tmp }}/register.rc"
+    exit "$rc"
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: stork-agent
+  vars:
+    ansible_remote_tmp: "{{ stork_agent_remote_tmp }}"
+  environment:
+    STORK_AGENT_SERVER_TOKEN: "{{ stork_agent_server_token }}"
+    # Prefer this over SSL_CERT_FILE so gRPC mTLS still uses Stork's CA files.
+    STORK_AGENT_SKIP_TLS_CERT_VERIFICATION: "{{ 'true' if (tls_enabled | default(false) | bool) else omit }}"
+  register: stork_agent_register
+  changed_when: stork_agent_register.rc == 0
+  failed_when: false
+  no_log: true
+
+- name: Read stork-agent register output when register reported failure
+  when:
+    - stork_agent_needs_register | bool
+    - stork_agent_register.rc | default(0) != 0
+  ansible.builtin.slurp:
+    src: "{{ stork_agent_remote_tmp }}/register.out"
+  register: stork_agent_register_log
+  failed_when: false
+
+- name: Check registration artifacts after ping-failed register
+  when:
+    - stork_agent_needs_register | bool
+    - stork_agent_register.rc | default(0) != 0
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ stork_agent_token_path }}"
+    - /var/lib/stork-agent/server-cert.pem
+  register: stork_agent_register_artifacts
+
+- name: Accept register when certs exist but ping failed only because agent was stopped
+  when:
+    - stork_agent_needs_register | bool
+    - stork_agent_register.rc | default(0) != 0
+  vars:
+    stork_agent_register_out: >-
+      {{
+        (stork_agent_register_log.content | default('') | b64decode)
+        if stork_agent_register_log is defined and stork_agent_register_log.content is defined
+        else ''
+      }}
+  ansible.builtin.set_fact:
+    stork_agent_register_ping_soft_ok: >-
+      {{
+        (
+          stork_agent_register_artifacts.results
+          | selectattr('stat.exists')
+          | list
+          | length
+        ) == (stork_agent_register_artifacts.results | length)
+        and (stork_agent_register_out is search('(?i)cannot ping machine|problem pinging machine'))
+        and (stork_agent_register_out is not search('(?i)bad certificate'))
+        and (
+          stork_agent_register_out is search('(?i)connection refused|unavailable|transport:.*dial')
+          or stork_agent_register_out is search('(?i)cannot ping machine')
+        )
+      }}
+  no_log: true
+
+- name: Fail if Stork agent registration failed
+  when:
+    - stork_agent_needs_register | bool
+    - stork_agent_register.rc | default(0) != 0
+    - not (stork_agent_register_ping_soft_ok | default(false) | bool)
+  ansible.builtin.fail:
+    msg: >-
+      stork-agent register failed (rc={{ stork_agent_register.rc }}).
+      URL={{ stork_server_url }} agent={{ stork_agent_host }}:{{ stork_agent_port }}.
+      agent-host must be this Kea host's mgmt_ip (not stork).
+      Firewall must allow TCP/{{ stork_agent_port }} from stork {{ hostvars[groups['stork_servers'][0]].mgmt_ip }}.
+      If you see 'bad certificate': ensure isc-stork-agent was stopped during
+      register and SSL_CERT_FILE is unset on the agent service (breaks gRPC mTLS).
+      Output:
+      {{
+        (stork_agent_register_log.content | default('') | b64decode)
+        if stork_agent_register_log is defined and stork_agent_register_log.content is defined
+        else '(no register.out)'
+      }}
+
+- name: Ensure stork-agent is enabled and started
+  ansible.builtin.systemd:
+    name: "{{ stork_agent_service }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+
+# site.yml used to report ok while the agent crash-looped (bad agent.env).
+# Confirm it stays active after systemd accepts the start unit.
+- name: Assert stork-agent stayed active after start
+  ansible.builtin.command:
+    cmd: systemctl is-active {{ stork_agent_service }}
+  register: stork_agent_active_check
+  until: stork_agent_active_check.stdout == "active"
+  retries: 5
+  delay: 2
+  changed_when: false
+
+# After soft ping failure (or normal register), prove stork can reach the agent port.
+- name: Verify stork can TCP-connect to agent after start
+  ansible.builtin.wait_for:
+    host: "{{ stork_agent_host }}"
+    port: "{{ stork_agent_port | int }}"
+    timeout: 30
+    state: started
+  delegate_to: "{{ groups['stork_servers'][0] }}"
+  become: false
+
+# TCP is not enough: stale CA/fingerprint yields connect + tls: bad certificate.
+# Prove Stork's own gRPC mTLS (DB CA + server leaf) verifies the agent leaf.
+- name: Export Stork gRPC server cert/key for mTLS probe
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/stork-tool
+      - cert-export
+      - --db-host
+      - "{{ hostvars[groups['stork_servers'][0]]['stork_db_host'] | default('/var/run/postgresql') }}"
+      - --db-port
+      - "{{ hostvars[groups['stork_servers'][0]]['stork_db_port'] | default(5432) | string }}"
+      - --db-name
+      - "{{ hostvars[groups['stork_servers'][0]]['stork_db_name'] | default('stork') }}"
+      - --db-user
+      - "{{ hostvars[groups['stork_servers'][0]]['stork_db_user'] | default('stork') }}"
+      - -f
+      - "{{ item.form }}"
+      - -o
+      - "{{ item.dest }}"
+  environment:
+    STORK_DATABASE_PASSWORD: "{{ vault_stork_db_password }}"
+  loop:
+    - { form: cacert, dest: /tmp/stork-mtls-ca.pem }
+    - { form: srvcert, dest: /tmp/stork-mtls-srv.crt }
+    - { form: srvkey, dest: /tmp/stork-mtls-srv.key }
+  loop_control:
+    label: "{{ item.form }}"
+  delegate_to: "{{ groups['stork_servers'][0] }}"
+  run_once: true
+  changed_when: false
+  no_log: true
+
+- name: Verify stork→agent gRPC TLS with Stork mTLS credentials
+  ansible.builtin.shell: |
+    set -euo pipefail
+    out=$(mktemp)
+    trap 'rm -f "$out"' EXIT
+    set +e
+    timeout 10 openssl s_client \
+      -connect "{{ stork_agent_host }}:{{ stork_agent_port }}" \
+      -CAfile /tmp/stork-mtls-ca.pem \
+      -cert /tmp/stork-mtls-srv.crt \
+      -key /tmp/stork-mtls-srv.key \
+      </dev/null >"$out" 2>&1
+    rc=$?
+    set -e
+    if ! grep -q 'Verify return code: 0' "$out"; then
+      echo "stork→agent mTLS verify failed for {{ stork_agent_host }}:{{ stork_agent_port }} (openssl rc=$rc)" >&2
+      egrep -i 'verify|error|alert|subject=|issuer=|bad certificate' "$out" >&2 || cat "$out" >&2
+      exit 1
+    fi
+    if egrep -qi 'bad certificate|alert certificate' "$out"; then
+      echo "stork→agent TLS alert bad certificate for {{ stork_agent_host }}:{{ stork_agent_port }}" >&2
+      cat "$out" >&2
+      exit 1
+    fi
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ groups['stork_servers'][0] }}"
+  changed_when: false
+
+- name: Remove temporary Stork mTLS probe PEMs
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /tmp/stork-mtls-ca.pem
+    - /tmp/stork-mtls-srv.crt
+    - /tmp/stork-mtls-srv.key
+  delegate_to: "{{ groups['stork_servers'][0] }}"
+  run_once: true
+  changed_when: false

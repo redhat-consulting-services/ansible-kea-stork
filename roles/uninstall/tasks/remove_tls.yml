@@ -1,0 +1,19 @@
+---
+- name: Remove deployed TLS material
+  ansible.builtin.file:
+    path: "{{ tls_certs_dest }}"
+    state: absent
+  when: tls_certs_dest is defined and (tls_certs_dest | length) > 0
+
+- name: Remove leftover OS trust anchor file
+  ansible.builtin.file:
+    path: "/etc/pki/ca-trust/source/anchors/{{ tls_ca_trust_filename | default('kea-ca.crt') }}"
+    state: absent
+  register: uninstall_ca_anchor
+
+- name: Refresh OS trust after anchor removal
+  when: uninstall_ca_anchor is changed
+  ansible.builtin.command:
+    cmd: update-ca-trust extract
+  changed_when: true
+  failed_when: false

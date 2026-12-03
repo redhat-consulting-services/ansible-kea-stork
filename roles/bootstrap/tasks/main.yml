@@ -1,0 +1,59 @@
+---
+- name: Set system hostname
+  when: bootstrap_set_hostname | bool
+  ansible.builtin.hostname:
+    name: "{{ bootstrap_hostname_fqdn }}"
+    use: systemd
+
+- name: Ensure hostname is in /etc/hosts for local resolution
+  when:
+    - bootstrap_set_hostname | bool
+    - mgmt_ip is defined
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^\s*{{ mgmt_ip | regex_escape }}\s+'
+    line: "{{ mgmt_ip }} {{ bootstrap_hostname_fqdn }} {{ kea_hostname }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Configure RHSM server (Satellite / Capsule) when set
+  when:
+    - bootstrap_rhsm_register | bool
+    - rhsm_server_hostname | length > 0
+  ansible.builtin.command:
+    cmd: >-
+      subscription-manager config
+      --server.hostname={{ rhsm_server_hostname }}
+      {% if rhsm_rhsm_baseurl | length > 0 %}--rhsm.baseurl={{ rhsm_rhsm_baseurl }}{% endif %}
+  changed_when: true
+
+- name: Check whether the host is already registered with subscription-manager
+  when: bootstrap_rhsm_register | bool
+  ansible.builtin.command:
+    cmd: subscription-manager identity
+  register: bootstrap_rhsm_identity
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Register with Red Hat Subscription Manager via activation key
+  when:
+    - bootstrap_rhsm_register | bool
+    - bootstrap_rhsm_identity.rc != 0
+  community.general.redhat_subscription:
+    state: present
+    activationkey: "{{ vault_rhsm_activation_key }}"
+    org_id: "{{ vault_rhsm_org_id }}"
+    force_register: false
+  no_log: true
+  register: bootstrap_rhsm_register_result
+
+- name: Refresh subscription-manager after registration
+  when:
+    - bootstrap_rhsm_register | bool
+    - bootstrap_rhsm_identity.rc != 0
+    - bootstrap_rhsm_register_result is changed
+  ansible.builtin.command:
+    cmd: subscription-manager refresh
+  changed_when: true

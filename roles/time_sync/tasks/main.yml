@@ -1,0 +1,117 @@
+---
+# chrony ships with RHEL; it comes from BaseOS, which may not be reachable yet
+# (RHSM/Satellite registration happens in bootstrap, after this role).
+- name: Check that chrony is installed  # noqa: command-instead-of-module
+  ansible.builtin.command:
+    cmd: rpm -q chrony
+  register: time_sync_chrony_rpm
+  changed_when: false
+  failed_when: false
+
+- name: Fail when chrony is missing
+  when: time_sync_chrony_rpm.rc != 0
+  ansible.builtin.fail:
+    msg: >-
+      chrony is not installed on {{ inventory_hostname }}. Install it from your
+      RHEL mirror (dnf install chrony) and re-run.
+
+- name: Build managed chrony lines
+  ansible.builtin.set_fact:
+    time_sync_server_lines: >-
+      {{
+        time_sync_servers
+        | map('regex_replace', '^(.*)$', 'server \1 ' ~ time_sync_server_options)
+        | list
+      }}
+
+# Comment out every server/pool line that is not exactly one of ours (STIG/site-baseline
+# defaults, RHEL pool). Our own lines live in the managed block below.
+- name: Disable foreign chrony server/pool lines
+  when: time_sync_servers | length > 0
+  ansible.builtin.replace:
+    path: /etc/chrony.conf
+    regexp: >-
+      ^(?!(?:{{ time_sync_server_lines | map('regex_escape') | join('|') }})$)((?:server|pool)\s.*)$
+    replace: '# disabled by Ansible time_sync: \1'
+  notify: Restart chronyd
+
+# --- KVM PTP refclock (hypervisor clock via /dev/ptp0) ------------------------
+- name: Load ptp_kvm module now and at boot
+  when: time_sync_kvm_ptp_refclock | bool
+  community.general.modprobe:
+    name: ptp_kvm
+    state: present
+    persistent: present
+  register: time_sync_ptp_modprobe
+  failed_when: false
+
+- name: Check for /dev/ptp0
+  when: time_sync_kvm_ptp_refclock | bool
+  ansible.builtin.stat:
+    path: /dev/ptp0
+  register: time_sync_ptp_dev
+
+- name: Fail when the KVM PTP device is unavailable
+  when:
+    - time_sync_kvm_ptp_refclock | bool
+    - not time_sync_ptp_dev.stat.exists
+  ansible.builtin.fail:
+    msg: >-
+      time_sync_kvm_ptp_refclock is true but /dev/ptp0 does not exist on
+      {{ inventory_hostname }}. modprobe ptp_kvm:
+      {{ time_sync_ptp_modprobe.msg | default('ok') }}.
+      Check for a hardening blacklist (grep -r ptp /etc/modprobe.d/) and that the
+      guest runs on KVM (x86: clocksource kvm-clock). UTM/macOS has no ptp_kvm.
+
+# Written into chrony.conf itself: stock RHEL (and STIG-rewritten) chrony.conf
+# has no confdir/include, so /etc/chrony.d/*.conf would be silently ignored.
+- name: Manage chrony sources block
+  ansible.builtin.blockinfile:
+    path: /etc/chrony.conf
+    marker: "# {mark} ANSIBLE MANAGED: time_sync"
+    state: >-
+      {{ 'present' if (time_sync_server_lines | length > 0 or time_sync_kvm_ptp_refclock | bool) else 'absent' }}
+    block: |
+      {% for line in time_sync_server_lines %}
+      {{ line }}
+      {% endfor %}
+      {% if time_sync_kvm_ptp_refclock | bool %}
+      refclock PHC /dev/ptp0 poll 2 dpoll -2
+      {% endif %}
+  notify: Restart chronyd
+
+- name: Ensure chrony steps large offsets at startup
+  when: time_sync_makestep | length > 0
+  ansible.builtin.lineinfile:
+    path: /etc/chrony.conf
+    regexp: '^\s*makestep\s'
+    line: "makestep {{ time_sync_makestep }}"
+  notify: Restart chronyd
+
+- name: Ensure chronyd is enabled and running
+  ansible.builtin.systemd:
+    name: chronyd
+    state: started
+    enabled: true
+
+- name: Apply chrony changes before waiting for sync
+  ansible.builtin.meta: flush_handlers
+
+# chronyc talks to chronyd over its local Unix socket as root, so this works
+# even with STIG "cmdport 0" (that only disables the UDP command port).
+- name: Wait for chrony to synchronize
+  when: time_sync_server_lines | length > 0 or time_sync_kvm_ptp_refclock | bool
+  ansible.builtin.command:
+    argv:
+      - chronyc
+      - waitsync
+      - "{{ ((time_sync_wait_seconds | int) / 10) | round(0, 'ceil') | int }}"
+      - "0"
+      - "0"
+      - "10"
+  register: time_sync_waitsync
+  changed_when: false
+  failed_when: false
+
+- name: Check clock skew against the controller
+  ansible.builtin.include_tasks: skew.yml

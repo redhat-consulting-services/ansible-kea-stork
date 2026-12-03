@@ -1,0 +1,7 @@
+---
+# Peer mgmt/dhcp sources for HA — computed from inventory
+kea_ha_peer_sources: >-
+  {{
+    (groups['kea'] | map('extract', hostvars, 'dhcp_ip') | list)
+    | difference([dhcp_ip | default('')])
+  }}

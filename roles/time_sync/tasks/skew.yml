@@ -1,0 +1,55 @@
+---
+# Bracket the remote clock read with two controller timestamps; the remote value
+# must fall inside [t0, t1] ± time_sync_max_skew_seconds.
+- name: Record controller time before reading host clock
+  ansible.builtin.set_fact:
+    time_sync_t0: "{{ now().timestamp() }}"
+
+- name: Read host clock and sync state
+  ansible.builtin.command:
+    argv:
+      - /bin/sh
+      - -c
+      - date -u +%s.%N; timedatectl show -p NTPSynchronized --value
+  register: time_sync_host_clock
+  changed_when: false
+
+- name: Evaluate clock skew
+  vars:
+    time_sync_t1: "{{ now().timestamp() }}"
+    time_sync_remote: "{{ time_sync_host_clock.stdout_lines[0] | float }}"
+    time_sync_mid: "{{ ((time_sync_t0 | float) + (time_sync_t1 | float)) / 2 }}"
+  ansible.builtin.set_fact:
+    time_sync_skew: "{{ ((time_sync_remote | float) - (time_sync_mid | float)) | round(3) }}"
+    time_sync_uncertainty: "{{ (((time_sync_t1 | float) - (time_sync_t0 | float)) / 2) | round(3) }}"
+    time_sync_synchronized: "{{ (time_sync_host_clock.stdout_lines[1] | default('no')) == 'yes' }}"
+
+- name: Report clock state
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: skew {{ time_sync_skew }} s vs controller
+      (±{{ time_sync_uncertainty }} s), chrony synchronized={{ time_sync_synchronized }}
+
+- name: Fail on clock skew
+  when: >-
+    (time_sync_skew | float | abs)
+    > (time_sync_max_skew_seconds | float) + (time_sync_uncertainty | float)
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }} clock is {{ time_sync_skew }} s off the controller
+      (limit {{ time_sync_max_skew_seconds }} s). Stork gRPC mTLS fails with
+      "tls: bad certificate", Kea HA terminates and RHSM/TLS checks break.
+      Fix time sync (time_sync_servers / time_sync_kvm_ptp_refclock) or step the
+      clock once from the controller:
+      ssh -t {{ inventory_hostname }} sudo date -u -s "'$(date -u '+%F %T')'"
+      then sudo systemctl restart chronyd on that host.
+      chronyc waitsync: {{ time_sync_waitsync.stdout | default('n/a') | trim }}
+
+- name: Fail when chrony is not synchronized
+  when:
+    - time_sync_require_synchronized | bool
+    - not (time_sync_synchronized | bool)
+  ansible.builtin.fail:
+    msg: >-
+      chrony on {{ inventory_hostname }} has no synchronized source
+      (timedatectl NTPSynchronized=no). Check: sudo chronyc -n sources.

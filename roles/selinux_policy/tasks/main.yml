@@ -1,0 +1,43 @@
+---
+- name: Assert SELinux is enforcing
+  when: selinux_enforce_check | bool
+  block:
+    - name: Gather SELinux status
+      ansible.builtin.command:
+        cmd: getenforce
+      register: selinux_getenforce
+      changed_when: false
+      check_mode: false
+
+    - name: Fail if SELinux is not Enforcing
+      ansible.builtin.fail:
+        msg: >-
+          SELinux must remain Enforcing (got {{ selinux_getenforce.stdout }}).
+          Never set permissive for this deployment.
+      when: selinux_getenforce.stdout | lower != "enforcing"
+
+- name: Install SELinux policy build tools when modules are defined
+  ansible.builtin.package:
+    name:
+      - policycoreutils
+      - policycoreutils-python-utils
+      - checkpolicy
+      - selinux-policy-devel
+    state: present
+  when: selinux_modules | length > 0
+
+- name: Ensure SELinux build directory exists
+  ansible.builtin.file:
+    path: "{{ selinux_policy_build_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+  when: selinux_modules | length > 0
+
+- name: Deploy and load custom SELinux modules
+  ansible.builtin.include_tasks: module.yml
+  loop: "{{ selinux_modules }}"
+  loop_control:
+    loop_var: selinux_module
+  when: selinux_modules | length > 0

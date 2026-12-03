@@ -1,0 +1,132 @@
+---
+# Convert an ISC dhcpd.conf to Kea with keama, on the first Kea host (right arch,
+# no tooling needed on the controller). Nothing is deployed: output lands in
+# migration/<timestamp>/ for review. See docs/MIGRATION.md.
+#
+#   ansible-playbook -i inventories/<env> playbooks/migrate.yml \
+#     -e dhcpd_conf=/path/to/dhcpd.conf --ask-vault-pass
+- name: Convert ISC dhcpd config with keama
+  hosts: kea[0]
+  gather_facts: true
+  vars:
+    # Binary lives in the work dir and is removed with it (/tmp is noexec on CIS)
+    keama_workdir: /var/lib/kea-migrate
+    keama_bin: "{{ keama_workdir }}/keama"
+    # perform: resolve hostnames in fixed-address on this host | fatal | pass
+    keama_resolve: perform
+    # true: host reservations go into their subnet (Kea default is global)
+    keama_reservations_in_subnet: true
+    migrate_out_dir: "{{ (playbook_dir ~ '/..') | realpath }}/migration/{{ lookup('pipe', 'date -u +%Y%m%dT%H%M%SZ') }}"
+  tasks:
+    - name: Require dhcpd_conf
+      ansible.builtin.assert:
+        that:
+          - dhcpd_conf is defined
+          - dhcpd_conf is file
+        fail_msg: "Pass -e dhcpd_conf=/path/to/dhcpd.conf (a file on the controller)"
+
+    - name: Pin the output directory for this run
+      ansible.builtin.set_fact:
+        migrate_out: "{{ migrate_out_dir }}"
+
+    - name: Create private work directory
+      ansible.builtin.file:
+        path: "{{ keama_workdir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Stage keama binary
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/keama/{{ ansible_facts['architecture'] }}/keama"
+        dest: "{{ keama_bin }}"
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Copy dhcpd.conf to the work directory
+      ansible.builtin.copy:
+        src: "{{ dhcpd_conf }}"
+        dest: "{{ keama_workdir }}/dhcpd.conf"
+        owner: root
+        group: root
+        mode: "0600"
+
+    # rc = number of conversion problems, not a hard failure; parse errors leave no output.
+    - name: Run keama
+      ansible.builtin.command:
+        argv: >-
+          {{ [keama_bin, '-4', '-r', keama_resolve, '-l', kea_hooks_dir]
+             + (['-N'] if keama_reservations_in_subnet | bool else [])
+             + ['-i', keama_workdir ~ '/dhcpd.conf', '-o', keama_workdir ~ '/kea-dhcp4.keama.json'] }}
+      register: migrate_keama
+      changed_when: false
+      failed_when: false
+
+    - name: Save keama log
+      ansible.builtin.copy:
+        dest: "{{ keama_workdir }}/keama.log"
+        content: |
+          rc={{ migrate_keama.rc }}
+          {{ migrate_keama.stdout }}
+          {{ migrate_keama.stderr }}
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Check keama produced output
+      ansible.builtin.stat:
+        path: "{{ keama_workdir }}/kea-dhcp4.keama.json"
+      register: migrate_keama_out
+
+    - name: Create local output directory
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_become: false  # inventory sets it; var beats the keyword
+        ansible_connection: local
+      ansible.builtin.file:
+        path: "{{ migrate_out }}"
+        state: directory
+        mode: "0700"
+
+    - name: Fetch keama output and log
+      ansible.builtin.fetch:
+        src: "{{ keama_workdir }}/{{ item }}"
+        dest: "{{ migrate_out }}/{{ item }}"
+        flat: true
+      loop: "{{ ['keama.log'] + (['kea-dhcp4.keama.json'] if migrate_keama_out.stat.exists else []) }}"
+
+    # dhcpd.conf may hold OMAPI/DDNS keys; leave neither it nor keama on the Kea host.
+    - name: Remove work directory
+      ansible.builtin.file:
+        path: "{{ keama_workdir }}"
+        state: absent
+
+    - name: Fail when keama could not parse dhcpd.conf
+      ansible.builtin.fail:
+        msg: "keama produced no output (dhcpd.conf parse error). See {{ migrate_out }}/keama.log"
+      when: not migrate_keama_out.stat.exists
+
+    - name: Draft inventory vars from keama output
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_become: false  # inventory sets it; var beats the keyword
+        ansible_connection: local
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../scripts/keama_to_vars.py"
+          - "{{ migrate_out }}/kea-dhcp4.keama.json"
+          - "{{ migrate_out }}/migrated.yml"
+      register: migrate_vars
+      changed_when: migrate_vars.rc == 0
+      failed_when: false
+
+    - name: Show conversion summary
+      ansible.builtin.debug:
+        msg: "{{ (migrate_keama.stderr_lines | select('search', 'WARNING') | list)
+                 + migrate_vars.stdout_lines + migrate_vars.stderr_lines
+                 + ['', 'Output: ' ~ migrate_out, 'Next: docs/MIGRATION.md step 3 (review)'] }}"

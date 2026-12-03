@@ -1,0 +1,8 @@
+---
+selinux_modules: []
+# Example after lab audit2allow review:
+# selinux_modules:
+#   - name: kea_stork_local
+#     te_file: kea_stork_local.te
+selinux_policy_build_dir: /var/lib/kea/selinux
+selinux_enforce_check: true

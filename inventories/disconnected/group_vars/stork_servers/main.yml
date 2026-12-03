@@ -1,0 +1,11 @@
+---
+repos_packages: "{{ packages_stork }}"
+firewall_role: stork
+selinux_modules: []
+# Extra DNS/IP SANs on the stork leaf (merged with hostname + mgmt_ip).
+# After changing SANs with tls_cert_source=generated, remove files/tls-ca/stork/
+# (or the whole files/tls-ca) so gen_lab_tls.sh re-issues the leaf.
+# tls_dns_sans:
+#   - stork.example.com
+#   - dhcp-ui.example.com
+# tls_ip_sans: []

@@ -1,0 +1,142 @@
+---
+- name: Stop Stork server
+  ansible.builtin.include_tasks: stop_services.yml
+  vars:
+    uninstall_stop_services:
+      - "{{ uninstall_stork_server_service }}"
+
+- name: Check PostgreSQL is available for DB drop
+  ansible.builtin.command:
+    cmd: systemctl is-active {{ uninstall_postgresql_service }}
+  register: uninstall_pg_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Ensure postgres remote tmp exists for DB drop
+  when: uninstall_pg_active.rc == 0
+  ansible.builtin.file:
+    path: "{{ stork_postgres_remote_tmp | default('/var/lib/pgsql/.ansible-tmp') }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+  failed_when: false
+
+- name: Terminate backends and drop Stork DB/role
+  when: uninstall_pg_active.rc == 0
+  ansible.builtin.shell: |
+    set -euo pipefail
+    psql -v ON_ERROR_STOP=1 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{{ stork_db_name }}' AND pid <> pg_backend_pid();" || true
+    psql -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS {{ stork_db_name }};"
+    psql -v ON_ERROR_STOP=1 -c "DROP ROLE IF EXISTS {{ stork_db_user }};"
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: postgres
+  vars:
+    ansible_remote_tmp: "{{ stork_postgres_remote_tmp | default('/var/lib/pgsql/.ansible-tmp') }}"
+  failed_when: false
+
+- name: Remove Stork server.env and systemd drop-in
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ uninstall_stork_env }}"
+    - /etc/systemd/system/isc-stork-server.service.d
+    - /etc/stork
+  notify: Daemon reload systemd
+
+- name: Remove ISC Stork server package
+  ansible.builtin.include_tasks: remove_packages.yml
+  vars:
+    uninstall_packages: "{{ uninstall_isc_stork_packages }}"
+
+- name: Stop PostgreSQL before optional package/data wipe
+  when: uninstall_remove_rhel_deps | bool
+  ansible.builtin.include_tasks: stop_services.yml
+  vars:
+    uninstall_stop_services:
+      - "{{ uninstall_postgresql_service }}"
+
+- name: Remove optional RHEL Stork deps (including PostgreSQL)
+  when: uninstall_remove_rhel_deps | bool
+  ansible.builtin.include_tasks: remove_packages.yml
+  vars:
+    uninstall_packages: "{{ uninstall_rhel_stork_packages }}"
+
+- name: Wipe PostgreSQL data directory
+  when:
+    - uninstall_remove_rhel_deps | bool
+    - uninstall_wipe_postgres_data | bool
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ uninstall_postgresql_data_dir }}"
+    - "{{ uninstall_postgresql_tmp_dir }}"
+    - /var/lib/pgsql/initdb_postgresql.log
+
+- name: Remove Stork UI any-source port opening
+  ansible.posix.firewalld:
+    port: "{{ stork_ui_port | default(443) }}/tcp"
+    permanent: true
+    immediate: true
+    state: disabled
+    zone: "{{ firewall_mgmt_zone | default('public') }}"
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Remove Stork UI firewall rich rules
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4"
+      source address="{{ item }}"
+      port port="{{ stork_ui_port | default(443) }}" protocol="tcp"
+      accept
+    permanent: true
+    immediate: true
+    state: disabled
+    zone: "{{ firewall_mgmt_zone | default('public') }}"
+  loop: "{{ stork_ui_allowed_cidrs | default([mgmt_network_cidr] if mgmt_network_cidr is defined else []) | reject('equalto', '0.0.0.0/0') | list }}"
+  failed_when: false
+  notify: Reload firewalld
+
+# Kea hosts DB (roles/firewall/tasks/stork.yml). Removed regardless of
+# kea_hosts_db_enabled, in case it was turned off after deployment.
+- name: Remove PostgreSQL rich rules for Kea nodes (hosts DB)
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4"
+      source address="{{ hostvars[item].mgmt_ip }}"
+      port port="{{ kea_hosts_db_port | default(5432) }}" protocol="tcp"
+      accept
+    permanent: true
+    immediate: true
+    state: disabled
+    zone: "{{ firewall_mgmt_zone | default('public') }}"
+  loop: "{{ groups['kea'] | default([]) }}"
+  failed_when: false
+  notify: Reload firewalld
+
+- name: Remove deployed TLS on Stork host
+  ansible.builtin.include_tasks: remove_tls.yml
+
+- name: Remove local ISC repo and RPM cache on Stork
+  ansible.builtin.include_tasks: remove_repo.yml
+
+- name: Remove compliance / SELinux build dirs on Stork
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ compliance_remote_dir | default('/var/lib/kea/compliance') }}"
+    - "{{ selinux_policy_build_dir | default('/var/lib/kea/selinux') }}"
+
+- name: Update AIDE on Stork
+  when: uninstall_update_aide | bool
+  ansible.builtin.include_tasks: aide.yml
+
+- name: Flush uninstall handlers on Stork
+  ansible.builtin.meta: flush_handlers

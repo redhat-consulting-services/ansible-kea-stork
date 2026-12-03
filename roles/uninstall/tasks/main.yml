@@ -1,0 +1,3 @@
+---
+- name: Dispatch uninstall by inventory group
+  ansible.builtin.include_tasks: "{{ uninstall_profile }}.yml"

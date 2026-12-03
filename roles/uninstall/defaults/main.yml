@@ -1,0 +1,67 @@
+---
+# Require -e uninstall_confirm=yes (safety gate in playbooks/uninstall.yml).
+uninstall_confirm: ""
+
+# Also remove RHEL deps we installed for the stack (PostgreSQL, createrepo_c, …).
+# Never removes firewalld by default.
+uninstall_remove_rhel_deps: false
+
+# When removing PostgreSQL packages, also wipe the data directory.
+uninstall_wipe_postgres_data: true
+
+# Restore dhcp NIC to ipv4.method=auto (may pull hypervisor DHCP — lab only).
+uninstall_revert_dhcp_nic: false
+
+# Refresh AIDE baseline after removals when aide is installed.
+uninstall_update_aide: true
+
+# Remove ISC/EPEL key files we dropped under /etc/pki/rpm-gpg (not rpm -e keys).
+uninstall_remove_gpg_files: true
+
+uninstall_stork_server_service: isc-stork-server
+uninstall_stork_agent_service: isc-stork-agent
+uninstall_kea_service: kea-dhcp4
+uninstall_postgresql_service: postgresql
+
+uninstall_isc_stork_packages:
+  - isc-stork-server
+uninstall_isc_kea_packages:
+  - isc-stork-agent
+  - isc-kea-pgsql
+  - isc-kea-admin
+  - isc-kea-dhcp4
+  - isc-kea-hooks
+  - isc-kea-common
+uninstall_isc_client_packages:
+  - isc-kea-perfdhcp
+  - isc-kea-common
+
+uninstall_rhel_stork_packages:
+  - postgresql-server
+  - postgresql
+  - postgresql-contrib
+  - python3-psycopg2
+  - createrepo_c
+  - rsync
+uninstall_rhel_kea_packages:
+  - log4cplus
+  - postgresql
+  - libpq
+  - createrepo_c
+  - rsync
+uninstall_rhel_client_packages:
+  - log4cplus
+  - createrepo_c
+  - rsync
+
+# Paths (override via inventory; match site deploy vars).
+uninstall_stork_env: "{{ stork_server_env_path | default('/etc/stork/server.env') }}"
+uninstall_stork_agent_env: "{{ stork_agent_env_path | default('/etc/stork/agent.env') }}"
+uninstall_stork_agent_state: /var/lib/stork-agent
+uninstall_kea_config_dir: /etc/kea
+uninstall_kea_state_dirs:
+  - /var/lib/kea
+  - /var/log/kea
+  - /var/run/kea
+uninstall_postgresql_data_dir: "{{ postgresql_data_dir | default('/var/lib/pgsql/data') }}"
+uninstall_postgresql_tmp_dir: "{{ postgresql_tmpdir | default('/var/lib/pgsql/tmp') }}"

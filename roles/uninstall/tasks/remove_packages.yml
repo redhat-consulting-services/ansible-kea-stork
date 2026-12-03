@@ -1,0 +1,7 @@
+---
+- name: Remove packages
+  ansible.builtin.package:
+    name: "{{ item }}"
+    state: absent
+  loop: "{{ uninstall_packages | default([]) }}"
+  failed_when: false

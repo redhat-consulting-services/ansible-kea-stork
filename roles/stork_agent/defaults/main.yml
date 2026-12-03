@@ -1,0 +1,8 @@
+---
+stork_agent_package: isc-stork-agent
+stork_agent_service: isc-stork-agent
+stork_agent_env_path: /etc/stork/agent.env
+# Stork 2.6 stores the agent token here after register (not tokens/agent-token.txt).
+stork_agent_token_path: /var/lib/stork-agent/token.txt
+# CIS/STIG often mounts /tmp noexec — keep become_user module tmp off /tmp.
+stork_agent_remote_tmp: /var/lib/stork-agent/.ansible-tmp

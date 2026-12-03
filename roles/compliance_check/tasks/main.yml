@@ -1,0 +1,63 @@
+---
+- name: Ensure OpenSCAP and SSG content are installed
+  ansible.builtin.package:
+    name:
+      - openscap-scanner
+      - scap-security-guide
+    state: present
+
+- name: Ensure remote compliance output directory exists
+  ansible.builtin.file:
+    path: "{{ compliance_remote_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Ensure local reports directory exists on controller
+  ansible.builtin.file:
+    path: "{{ playbook_dir }}/../{{ compliance_reports_dir }}"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+  connection: local
+  become: false
+  vars:
+    ansible_become: false
+  run_once: true
+
+- name: Assert OpenSCAP datastream is present
+  ansible.builtin.stat:
+    path: "{{ openscap_datastream }}"
+  register: compliance_ds
+
+- name: Fail when SSG datastream is missing
+  ansible.builtin.fail:
+    msg: >-
+      Datastream not found: {{ openscap_datastream }}.
+      Install scap-security-guide or set openscap_datastream.
+  when: not compliance_ds.stat.exists
+
+- name: List profiles in datastream (for diagnostics)
+  ansible.builtin.command:
+    cmd: oscap info "{{ openscap_datastream }}"
+  register: compliance_ds_info
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Normalize OpenSCAP profile list
+  ansible.builtin.set_fact:
+    compliance_profiles: >-
+      {{
+        openscap_profiles
+        if (openscap_profiles is defined and openscap_profiles | length > 0)
+        else [{'name': 'default', 'id': openscap_profile}]
+      }}
+
+- name: Evaluate or remediate each OpenSCAP profile
+  ansible.builtin.include_tasks: profile.yml
+  loop: "{{ compliance_profiles }}"
+  loop_control:
+    loop_var: compliance_profile
+    label: "{{ compliance_profile.name }} ({{ compliance_profile.id }})"

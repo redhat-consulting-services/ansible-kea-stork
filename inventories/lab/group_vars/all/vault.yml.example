@@ -1,0 +1,23 @@
+---
+# Copy to vault.yml and encrypt:
+#   cp vault.yml.example vault.yml
+#   ansible-vault encrypt inventories/lab/group_vars/all/vault.yml
+
+vault_ansible_become_password: "CHANGE_ME_SUDO_PASSWORD"
+
+# Red Hat Subscription Manager (activation key registration)
+vault_rhsm_org_id: "CHANGE_ME_ORG_ID"
+vault_rhsm_activation_key: "CHANGE_ME_ACTIVATION_KEY"
+
+vault_stork_db_password: "CHANGE_ME_STORK_DB_PASSWORD"
+# Stork policy: 12–120 chars, upper+lower+digit+special
+vault_stork_admin_password: "ChangeMe!Stork12"
+# Leave empty. Token is exported live from the Stork DB at deploy time.
+# A saved value goes stale after uninstall/DB wipe → "server token is wrong".
+vault_stork_server_token: ""
+
+vault_kea_api_user: stork-agent
+vault_kea_api_password: "CHANGE_ME_KEA_API_PASSWORD"
+
+# Kea host reservations DB (PostgreSQL on the stork host): role kea, db kea_hosts
+vault_kea_hosts_db_password: "CHANGE_ME_KEA_HOSTS_DB_PASSWORD"

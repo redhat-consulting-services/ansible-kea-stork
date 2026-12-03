@@ -1,0 +1,285 @@
+---
+# Vendor everything needed on a disconnected Ansible controller that is NOT in
+# RHEL BaseOS/AppStream: ISC RPMs, Galaxy collections, controller pip wheels.
+#
+# Usage (connected host; no sudo/vault — only writes under the repo tree):
+#   ansible-playbook -i localhost, -c local playbooks/offline_bundle.yml
+#
+# Then transfer the whole repo (or the transfer tarball this play creates).
+# See docs/OFFLINE.md.
+- name: Refresh offline vendor tree (RPMs, Galaxy, pip wheels)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    ansible_become: false
+    galaxy_vendor_dir: "{{ playbook_dir }}/../files/galaxy"
+    wheels_vendor_dir: "{{ playbook_dir }}/../files/wheels"
+    collections_install_dir: "{{ playbook_dir }}/../collections"
+    # Disconnected Ansible controller (ansible-core 2.16 needs Python >= 3.10)
+    controller_arch: x86_64
+    controller_python_version: "3.11"
+  tasks:
+    # Pin once — lookup('pipe', date) in play vars re-evaluates and desyncs filenames.
+    - name: Resolve repo root and bundle timestamp
+      ansible.builtin.set_fact:
+        repo_root: "{{ (playbook_dir ~ '/..') | realpath }}"
+        bundle_timestamp: "{{ lookup('pipe', 'date -u +%Y%m%dT%H%M%SZ') }}"
+
+    - name: Set offline_bundle output directory
+      ansible.builtin.set_fact:
+        bundle_root: "{{ repo_root }}/offline_bundle"
+
+    - name: Download pinned ISC RPMs into files/rpms
+      ansible.builtin.command:
+        cmd: python3 {{ repo_root }}/scripts/fetch_rpms.py
+      changed_when: true
+
+    - name: Ensure vendor directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ galaxy_vendor_dir }}"
+        - "{{ wheels_vendor_dir }}"
+        - "{{ collections_install_dir }}"
+        - "{{ bundle_root }}"
+        - "{{ bundle_root }}/rpms"
+        - "{{ bundle_root }}/gpg"
+        - "{{ bundle_root }}/keama"
+        - "{{ bundle_root }}/galaxy"
+        - "{{ bundle_root }}/wheels"
+
+    # Preflight BEFORE clearing anything: ansible-core 2.16 crashes on Python 3.14
+    # (module_utils/urls.py uses ssl.PROTOCOL_TLSv1), which once wiped files/galaxy
+    # and then failed. Use a Python 3.10–3.12 venv for this play (docs/OFFLINE.md).
+    - name: Check that ansible-galaxy and pip work on this host
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - ansible-galaxy --version >/dev/null && python3 -m pip --version >/dev/null && python3 -c 'import ssl; ssl.PROTOCOL_TLSv1'
+      register: offline_toolchain
+      changed_when: false
+      failed_when: false
+
+    - name: Fail early when the controller toolchain is broken
+      when: offline_toolchain.rc != 0
+      ansible.builtin.fail:
+        msg: >-
+          ansible-galaxy/pip don't work with this Python
+          ({{ offline_toolchain.stderr | default('') | regex_search('[A-Za-z]*Error[^\n]*') | default('see stderr', true) }}).
+          ansible-core 2.16 supports controller Python 3.10–3.12 (3.14 removed
+          ssl.PROTOCOL_TLSv1). Nothing was deleted. Recreate the venv, e.g.:
+          python3.12 -m venv .venv && .venv/bin/pip install -r requirements-controller.txt
+
+    - name: Clear previous Galaxy download cache
+      ansible.builtin.file:
+        path: "{{ galaxy_vendor_dir }}"
+        state: absent
+
+    - name: Recreate Galaxy download directory
+      ansible.builtin.file:
+        path: "{{ galaxy_vendor_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Download Ansible collections (Galaxy → files/galaxy)
+      ansible.builtin.command:
+        cmd: >-
+          ansible-galaxy collection download
+          -r {{ playbook_dir }}/../requirements.yml
+          -p {{ galaxy_vendor_dir }}
+      changed_when: true
+
+    # Downloaded requirements.yml uses bare tarball names; install from that directory.
+    - name: Install collections into repo ./collections (offline-ready)
+      ansible.builtin.command:
+        cmd: >-
+          ansible-galaxy collection install
+          -r requirements.yml
+          -p {{ collections_install_dir }}
+          --force
+        chdir: "{{ galaxy_vendor_dir }}"
+      changed_when: true
+
+    - name: Clear previous pip wheel cache
+      ansible.builtin.file:
+        path: "{{ wheels_vendor_dir }}"
+        state: absent
+
+    - name: Recreate wheels directory
+      ansible.builtin.file:
+        path: "{{ wheels_vendor_dir }}"
+        state: directory
+        mode: "0755"
+
+    # Wheels are for the disconnected controller (RHEL 9 + AppStream python3.11),
+    # not for the machine running this play. pip evaluates markers on *this* host,
+    # so marker-gated deps are often skipped — verify_controller_wheels.py --repair
+    # fills gaps and hard-fails before any tarball is created.
+    - name: Download controller pip wheels (PyPI → files/wheels)
+      ansible.builtin.command:
+        cmd: >-
+          python3 -m pip download
+          -r {{ playbook_dir }}/../requirements-controller.txt
+          -d {{ wheels_vendor_dir }}
+          --only-binary=:all: --implementation cp
+          --python-version {{ controller_python_version }}
+          --platform manylinux_2_34_{{ controller_arch }}
+          --platform manylinux_2_28_{{ controller_arch }}
+          --platform manylinux2014_{{ controller_arch }}
+      changed_when: true
+
+    - name: Verify wheelhouse for target CPython (repair gaps, then re-check)
+      ansible.builtin.command:
+        cmd: >-
+          python3 {{ playbook_dir }}/../scripts/verify_controller_wheels.py
+          --requirements {{ playbook_dir }}/../requirements-controller.txt
+          --wheels-dir {{ wheels_vendor_dir }}
+          --python-version {{ controller_python_version }}
+          --arch {{ controller_arch }}
+          --repair
+      register: wheels_verify
+      changed_when: "'Repair:' in wheels_verify.stdout"
+      # Fail the play here — never emit a transfer tarball with a broken wheelhouse.
+
+    # ansible.builtin.copy is extremely slow on large trees (thousands of collection files).
+    # Galaxy tarballs are enough in offline_bundle; ./collections is in the full-tree tarball.
+    - name: Sync vendor trees into offline_bundle (cp -a)
+      ansible.builtin.command:
+        cmd: "cp -a {{ item.src }}/. {{ item.dest }}/"
+      loop:
+        - { src: "{{ playbook_dir }}/../files/rpms", dest: "{{ bundle_root }}/rpms" }
+        - { src: "{{ playbook_dir }}/../files/gpg", dest: "{{ bundle_root }}/gpg" }
+        - { src: "{{ playbook_dir }}/../files/keama", dest: "{{ bundle_root }}/keama" }
+        - { src: "{{ galaxy_vendor_dir }}", dest: "{{ bundle_root }}/galaxy" }
+        - { src: "{{ wheels_vendor_dir }}", dest: "{{ bundle_root }}/wheels" }
+      changed_when: true
+
+    - name: Write requirements files into offline_bundle
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../{{ item }}"
+        dest: "{{ bundle_root }}/{{ item }}"
+        mode: "0644"
+      loop:
+        - requirements.yml
+        - requirements-controller.txt
+
+    - name: Write RHEL packages that must exist on the target mirror
+      ansible.builtin.copy:
+        dest: "{{ bundle_root }}/RHEL_PACKAGES_REQUIRED.txt"
+        mode: "0644"
+        content: |
+          # Not vendored — must come from RHEL 9.8 BaseOS/AppStream on targets
+          # (and on the Ansible controller where noted).
+          postgresql-server
+          postgresql            # also on Kea nodes (kea-admin → psql) when kea_hosts_db_enabled
+          libpq                 # Kea nodes: libdhcp_pgsql.so (kea_hosts_db_enabled)
+          postgresql-contrib
+          python3-psycopg2
+          createrepo_c
+          firewalld
+          aide
+          openscap-scanner
+          scap-security-guide
+          policycoreutils
+          policycoreutils-python-utils
+          checkpolicy
+          selinux-policy-devel
+          rsync
+          curl
+          python3
+          python3-pip
+          openssl
+
+    - name: Write disconnected controller bootstrap notes into bundle
+      ansible.builtin.copy:
+        dest: "{{ bundle_root }}/CONTROLLER_BOOTSTRAP.txt"
+        mode: "0644"
+        content: |
+          Disconnected Ansible controller (after extracting the transfer tarball
+          or syncing this git tree with files/rpms, files/galaxy, files/wheels,
+          collections/ populated):
+
+          1) Python venv + wheels (no PyPI; do not upgrade pip):
+               sudo dnf install python3.11   # AppStream; RHEL 9 python3 is 3.9
+               python3.11 -m venv .venv
+               .venv/bin/pip install --no-index --find-links=files/wheels \
+                 -r requirements-controller.txt
+
+          2) Collections (no Galaxy) — either use preinstalled ./collections or:
+               (cd files/galaxy && ansible-galaxy collection install \
+                 -r requirements.yml -p ../../collections --force)
+
+          3) Deploy (BaseOS/AppStream must resolve RHEL_PACKAGES_REQUIRED.txt):
+               .venv/bin/ansible-playbook -i inventories/disconnected playbooks/site.yml \
+                 --vault-password-file ...
+
+          See docs/OFFLINE.md.
+
+    - name: Generate SHA256 manifest for the offline_bundle tree
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cd "{{ bundle_root }}"
+        find . -type f ! -name 'SHA256SUMS' -print0 \
+          | sort -z \
+          | xargs -0 sha256sum > SHA256SUMS
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Create offline_bundle tarball (vendor payload only)
+      ansible.builtin.command:
+        cmd: >-
+          tar -C {{ repo_root }} --no-xattrs
+          -czf {{ repo_root }}/offline_bundle-{{ bundle_timestamp }}.tar.gz
+          offline_bundle
+      environment:
+        COPYFILE_DISABLE: "1"
+      changed_when: true
+
+    - name: Create full tree transfer tarball (repo + vendored deps)
+      ansible.builtin.command:
+        # Air-gap payload: disconnected inventory only — no lab VMs/UTM/lab vault.
+        cmd: >-
+          tar -C {{ repo_root }} --no-xattrs
+          --exclude=.venv
+          --exclude=.git
+          --exclude=.ansible
+          --exclude=.cursor
+          --exclude=./files/tls-ca
+          --exclude=./reports
+          --exclude=./.build
+          --exclude=./migration
+          --exclude=./inventories/lab
+          --exclude=./docs/UTM.md
+          --exclude=./scripts/utm_set_dhcp_network.py
+          --exclude=./Agent.md
+          --exclude=./offline_bundle
+          --exclude=./playbooks/offline_bundle-*.tar.gz
+          --exclude=./playbooks/kea-lab-transfer-*.tar.gz
+          --exclude=./playbooks/kea-transfer-*.tar.gz
+          --exclude=./offline_bundle-*.tar.gz
+          --exclude=./kea-lab-transfer-*.tar.gz
+          --exclude=./kea-transfer-*.tar.gz
+          --exclude=./kea-transfer-*.sha256
+          --exclude=./offline_bundle-*.sha256
+          -czf {{ repo_root }}/kea-transfer-{{ bundle_timestamp }}.tar.gz
+          .
+      environment:
+        COPYFILE_DISABLE: "1"
+      changed_when: true
+
+    - name: Show bundle locations
+      ansible.builtin.debug:
+        msg: |
+          Vendored into the repo tree:
+            files/rpms/   files/galaxy/   files/wheels/   collections/
+          Archives at repo root:
+            {{ repo_root }}/offline_bundle-{{ bundle_timestamp }}.tar.gz   (vendor payload)
+            {{ repo_root }}/kea-transfer-{{ bundle_timestamp }}.tar.gz
+              (air-gap tree; inventories/disconnected only — lab/UTM excluded)
+          Disconnected steps: docs/OFFLINE.md

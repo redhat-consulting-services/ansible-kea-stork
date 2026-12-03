@@ -1,0 +1,23 @@
+---
+firewall_role: none
+firewall_mgmt_zone: public
+firewall_dhcp_zone: dhcp
+# Stork UI/API sources. Default: any (0.0.0.0/0 → open port, no source rich-rule).
+# To restrict, set explicit CIDRs, e.g. [mgmt_network_cidr, '10.50.0.0/16'].
+stork_ui_allowed_cidrs:
+  - 0.0.0.0/0
+# True when DHCP and mgmt share one NIC — do not move that iface into the dhcp
+# zone (that drops SSH). Open DHCP/HA rules on firewall_mgmt_zone instead.
+firewall_shared_interface: >-
+  {{
+    (dhcp_interface | default('')) | length > 0
+    and (mgmt_interface | default('')) | length > 0
+    and (dhcp_interface == mgmt_interface)
+  }}
+# Zone that receives DHCP server / client / HA openings.
+firewall_dhcp_rules_zone: >-
+  {{
+    firewall_mgmt_zone
+    if (firewall_shared_interface | default(false) | bool)
+    else firewall_dhcp_zone
+  }}
